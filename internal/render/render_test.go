@@ -155,6 +155,33 @@ func TestLiveRendererShrinkRecomputesCursorUp(t *testing.T) {
 	lr.End("")
 }
 
+func TestFormatIPWithMetaPutsASNBeforeOrgAndCityLast(t *testing.T) {
+	rs := gping.NewRunState(gping.ProbePing, "1.1.1.1", gping.CallerAnonymous, "", "rtt", false)
+	rs.MergeIPMeta(map[string]gping.IPMetadata{
+		"1.1.1.1": {IP: "1.1.1.1", CountryCode: strPtr("AU"), City: strPtr("South Brisbane"), ASN: i64Ptr(13335), Org: strPtr("Cloudflare, Inc")},
+		"9.9.9.9": {IP: "9.9.9.9", CountryCode: strPtr("CH"), Org: strPtr("Quad9")},
+	})
+	if got, want := formatIPWithMeta(rs, "1.1.1.1", false, 64), "1.1.1.1 (AU · AS13335 Cloudflare, Inc · South Brisbane)"; got != want {
+		t.Fatalf("wide: got %q, want %q", got, want)
+	}
+	// Compact keeps the ASN and drops the org name and city.
+	if got, want := formatIPWithMeta(rs, "1.1.1.1", true, 24), "1.1.1.1 (AU · AS13335)"; got != want {
+		t.Fatalf("compact: got %q, want %q", got, want)
+	}
+	// Too narrow for the country as well: the ASN outranks it.
+	if got, want := formatIPWithMeta(rs, "1.1.1.1", true, 20), "1.1.1.1 (AS13335)"; got != want {
+		t.Fatalf("compact narrow: got %q, want %q", got, want)
+	}
+	// Without an ASN, compact falls back to the org name.
+	if got, want := formatIPWithMeta(rs, "9.9.9.9", true, 20), "9.9.9.9 (CH · Quad9)"; got != want {
+		t.Fatalf("compact no-ASN: got %q, want %q", got, want)
+	}
+	// A narrow wide-mode column drops the city, then shortens the org, keeping the ASN intact.
+	if got, want := formatIPWithMeta(rs, "1.1.1.1", false, 34), "1.1.1.1 (AU · AS13335 Cloudflare…)"; got != want {
+		t.Fatalf("narrow: got %q, want %q", got, want)
+	}
+}
+
 func TestSponsorOSC8LinksStripANSIAndMarkdown(t *testing.T) {
 	// 1. StripANSI removes both ST-terminated and BEL-terminated OSC-8 links plus CSI codes.
 	stLink := "\x1b]8;;https://leaflow.net\x1b\\\x1b[38;5;45;4mLeaflow\x1b[0m\x1b]8;;\x1b\\"

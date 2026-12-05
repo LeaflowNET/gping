@@ -1607,29 +1607,82 @@ func formatIPWithMeta(rs *gping.RunState, ip string, compact bool, maxColW int) 
 	if !ok {
 		return ip
 	}
-	var parts []string
-	if cc := gping.DerefString(meta.CountryCode); cc != "" {
-		if !compact {
-			if city := gping.DerefString(meta.City); city != "" {
-				parts = append(parts, cc+"·"+city)
-			} else {
-				parts = append(parts, cc)
-			}
-		} else {
-			parts = append(parts, cc)
-		}
+	// Parts are shed by value so a narrow column keeps what matters most: the city goes
+	// first, then the org name is shortened (the fixed-width ASN still identifies the
+	// network), then the country. Compact skips the city and, when an ASN exists, the org.
+	cc := gping.DerefString(meta.CountryCode)
+	asn := ""
+	if meta.ASN != nil && *meta.ASN > 0 {
+		asn = fmt.Sprintf("AS%d", *meta.ASN)
 	}
-	if org := gping.DerefString(meta.Org); org != "" {
+	org := gping.DerefString(meta.Org)
+	if compact && asn != "" {
+		org = ""
+	}
+	if org != "" {
 		orgCap := 18
 		if maxColW >= 80 {
 			orgCap = maxColW - 26
 		} else if maxColW >= 48 {
 			orgCap = max(24, maxColW-24)
 		}
-		parts = append(parts, truncateWidth(org, orgCap))
+		org = truncateWidth(org, orgCap)
 	}
-	if meta.ASN != nil && *meta.ASN > 0 && (!compact || maxColW >= 32) {
-		parts = append(parts, fmt.Sprintf("AS%d", *meta.ASN))
+	city := ""
+	if !compact {
+		city = gping.DerefString(meta.City)
+	}
+
+	fits := func(s string) bool { return maxColW <= 0 || runewidth.StringWidth(s) <= maxColW }
+	out := joinIPMeta(ip, cc, asn, org, city)
+	if fits(out) {
+		return out
+	}
+	if out = joinIPMeta(ip, cc, asn, org, ""); fits(out) {
+		return out
+	}
+	if org != "" {
+		// Shrink the org into whatever room is left; below a few columns it is noise.
+		room := maxColW - runewidth.StringWidth(joinIPMeta(ip, cc, asn, "", ""))
+		if asn != "" {
+			room-- // space between ASN and org
+		} else {
+			room -= runewidth.StringWidth(" · ")
+		}
+		if room >= 6 {
+			return joinIPMeta(ip, cc, asn, truncateWidth(org, room), "")
+		}
+		if asn != "" {
+			org = ""
+		}
+		if out = joinIPMeta(ip, cc, asn, org, ""); fits(out) {
+			return out
+		}
+	}
+	if asn != "" {
+		if out = joinIPMeta(ip, "", asn, "", ""); fits(out) {
+			return out
+		}
+	}
+	return out
+}
+
+// joinIPMeta renders "ip (cc · ASN org · city)", omitting empty parts.
+func joinIPMeta(ip, cc, asn, org, city string) string {
+	var parts []string
+	if cc != "" {
+		parts = append(parts, cc)
+	}
+	switch {
+	case asn != "" && org != "":
+		parts = append(parts, asn+" "+org)
+	case asn != "":
+		parts = append(parts, asn)
+	case org != "":
+		parts = append(parts, org)
+	}
+	if city != "" {
+		parts = append(parts, city)
 	}
 	if len(parts) == 0 {
 		return ip
