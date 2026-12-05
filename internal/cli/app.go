@@ -711,7 +711,11 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 			stateMu.Unlock()
 		}
 
-		resizeCh, stopResize := render.WatchResize()
+		resizeFd := -1
+		if f, ok := stdout.(*os.File); ok {
+			resizeFd = int(f.Fd())
+		}
+		resizeCh, stopResize := render.WatchResize(resizeFd)
 		defer stopResize()
 
 		type runOutcome struct {

@@ -48,6 +48,7 @@ type LiveRenderer struct {
 	altScreen  bool
 	width      int
 	prevLines  int
+	prevFrame  []string
 	active     bool
 	ended      bool
 	cursorHide bool
@@ -69,12 +70,21 @@ func (lr *LiveRenderer) Width() int {
 	return w
 }
 
-// SetWidth updates the terminal width after a resize event.
+// SetWidth updates the terminal width after a resize event. The terminal reflows the
+// previous frame at the new width, so the cursor-up distance for the next redraw is
+// recomputed against it; otherwise shrinking leaves stale wrapped rows behind.
 func (lr *LiveRenderer) SetWidth(w int) {
-	if w >= 40 {
-		lr.mu.Lock()
-		lr.width = w
-		lr.mu.Unlock()
+	if w < 40 {
+		return
+	}
+	lr.mu.Lock()
+	defer lr.mu.Unlock()
+	if w == lr.width {
+		return
+	}
+	lr.width = w
+	if lr.prevFrame != nil {
+		lr.prevLines = countPhysicalLines(lr.prevFrame, w)
 	}
 }
 
@@ -126,6 +136,7 @@ func (lr *LiveRenderer) drawLocked(frame string) {
 	}
 	b.WriteString("\x1b[J")
 	_, _ = io.WriteString(lr.w, b.String())
+	lr.prevFrame = lines
 	lr.prevLines = countPhysicalLines(lines, lr.width)
 }
 

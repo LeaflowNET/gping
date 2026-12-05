@@ -138,6 +138,23 @@ func TestLiveRendererCursorAndConcurrency(t *testing.T) {
 	}
 }
 
+func TestLiveRendererShrinkRecomputesCursorUp(t *testing.T) {
+	var buf bytes.Buffer
+	lr := NewLiveRenderer(&buf, false, false, 100)
+	lr.Begin()
+	// Two full-width rows occupy two physical lines at 100 columns.
+	row := strings.Repeat("x", 100)
+	lr.Draw(row + "\n" + row + "\n")
+	// Shrinking to 50 columns reflows each row onto two lines, so the next redraw must climb four.
+	lr.SetWidth(50)
+	buf.Reset()
+	lr.Draw("next\n")
+	if !strings.HasPrefix(buf.String(), "\x1b[4A\r") {
+		t.Fatalf("expected cursor-up of 4 after shrink, got %q", buf.String())
+	}
+	lr.End("")
+}
+
 func TestSponsorOSC8LinksStripANSIAndMarkdown(t *testing.T) {
 	// 1. StripANSI removes both ST-terminated and BEL-terminated OSC-8 links plus CSI codes.
 	stLink := "\x1b]8;;https://leaflow.net\x1b\\\x1b[38;5;45;4mLeaflow\x1b[0m\x1b]8;;\x1b\\"
