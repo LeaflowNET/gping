@@ -1,0 +1,131 @@
+# gping
+
+Multi-call global network diagnostics CLI suite for [ping.je](https://ping.je) and Leaflow Ping (`gping`, `ghttp`, `gmtr`, `gtcp`, `gdns`).
+
+`gping` is a pure API client targeting the public [ping.je](https://ping.je) API (`https://api.ping.je`) and the commercial Leaflow Ping API (`https://ping.leaflow.cloud`). Login state is shared seamlessly with the [`leaflow`](https://github.com/LeaflowNET/leaflow) CLI (`~/.config/leaflow/config.yaml` and OS keychain).
+
+## Commands
+
+A single binary acts as five tools via symlinks (created automatically by the installer or `gping install-links`), or via explicit subcommands (`gping <mode>`):
+
+| Command | Subcommand | Description |
+| --- | --- | --- |
+| `gping` | `gping ping` | Global ICMP ping (`-c 0` or `-t` for continuous ping with sparklines) |
+| `ghttp` | `gping http` | Global HTTP/1.1, HTTP/2, HTTP/3 timing waterfall & TLS inspection |
+| `gmtr` | `gping mtr` | Global MTR hop-by-hop route trace |
+| `gtcp` | `gping tcp` | Global TCP handshake check |
+| `gdns` | `gping dns` | Global DNS lookup (UDP / `--tcp` / `--dot` / `--dnssec`) |
+
+## Install
+
+On Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/LeaflowNET/gping/main/install.sh | sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/LeaflowNET/gping/main/install.ps1 | iex
+```
+
+Both installers verify the downloaded archive against `checksums.txt` and set up `ghttp`, `gmtr`, `gtcp`, and `gdns` aliases alongside `gping`.
+
+| Env var | Description |
+| --- | --- |
+| `GPING_VERSION` | Release version to install (default: latest) |
+| `GPING_INSTALL_DIR` | Target directory (default: `~/.local/bin` or `%LOCALAPPDATA%\Programs\gping`) |
+| `GPING_NO_LINKS` | Set to `1` to skip creating `ghttp`/`gmtr`/`gtcp`/`gdns` links |
+| `GPING_NO_PATH` | Set to `1` to skip editing user `PATH` (`install.ps1`) |
+| `GPING_UNINSTALL` | Set to `1` to uninstall |
+| `GPING_PURGE` | Set to `1` with uninstall to also remove shared Leaflow credentials/config |
+
+With Go:
+
+```sh
+go install github.com/LeaflowNET/gping/cmd/gping@latest
+gping install-links
+```
+
+## Quick Start
+
+```sh
+# Global ICMP ping
+gping 1.1.1.1
+gping 1.1.1.1 --country CN,HK --max-nodes 12
+
+# Continuous ping with live terminal table & sparklines
+gping -t 1.1.1.1
+
+# Synchronous / script-friendly output
+gping --wait 10 1.1.1.1
+gping --mode stream 1.1.1.1
+gping --json --wait 10 1.1.1.1 | jq .summary
+gping --jsonl 1.1.1.1
+gping --markdown --wait 10 1.1.1.1
+
+# HTTP / TLS / HTTP3 timing waterfall
+ghttp https://example.com --http3 -v
+ghttp https://example.com -X HEAD -H "Accept: application/json"
+
+# MTR route trace
+gmtr 1.1.1.1
+gmtr 1.1.1.1 --country HK
+
+# TCP handshake check
+gtcp 1.1.1.1:443
+gtcp example.com -p 443
+
+# DNS lookup (supports dig-style @resolver and record type)
+gdns example.com AAAA
+gdns @1.1.1.1:853 one.one.one.one HTTPS --dot
+
+# List available probe nodes
+gping nodes
+```
+
+## Authentication
+
+Anonymous probing works out of the box against `https://api.ping.je`.
+
+Sign in once for higher quotas or commercial project probing (shared with `leaflow login`):
+
+```sh
+gping login            # Browser OIDC PKCE flow
+gping login --device   # Device authorization flow (for SSH / headless hosts)
+gping whoami           # Inspect active auth mode, account, and endpoints
+gping logout           # Revoke and clear shared credentials
+```
+
+For commercial project probes (including private RFC 1918 targets on project nodes):
+
+```sh
+gping --project <project-id> --private 10.0.0.1
+```
+
+In CI, pass an IAM scoped token via `LEAFLOW_TOKEN` (or `--token`). Pass `--anon` to force anonymous mode even when logged in. Override the API endpoint with `--api` or `GPING_API_URL`.
+
+## Exit Codes
+
+- `0` — All dispatched nodes succeeded
+- `1` — Partial or full probe failure
+- `2` — Usage / configuration / client error
+
+## Uninstall
+
+```sh
+gping uninstall
+```
+
+Pass `--dry-run` to preview what will be removed. By default, shared `~/.config/leaflow` credentials and `config.yaml` are preserved so the `leaflow` CLI stays signed in. Pass `--purge-auth` or `--purge` to remove shared credentials/config as well.
+
+Or via the installer script:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/LeaflowNET/gping/main/install.sh | sh -s -- --uninstall
+```
+
+## License
+
+[MIT](./LICENSE)

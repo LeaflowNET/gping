@@ -1,0 +1,10 @@
+/gping
+/ghttp
+/gmtr
+/gtcp
+/gdns
+*.exe
+/dist/
+/out/
+coverage.out
+.DS_Store
