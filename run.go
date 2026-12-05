@@ -1116,6 +1116,7 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 		currentGrant = disp.Realtime
 		workers      sync.WaitGroup
 		lastEventNs  atomic.Int64
+		wsConnected  atomic.Bool
 	)
 	lastEventNs.Store(time.Now().UnixNano())
 
@@ -1177,7 +1178,9 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 		return getGrant(), false
 	}
 
-	// Heartbeat loop keeping viewer lease alive and renewing WS ticket before expiry.
+	// Heartbeat loop: skipped while connected to the primary Go built-in WS (where RFC 6455
+	// Ping/Pong renews the viewer lease automatically). Runs only during WS disconnect fallback
+	// or when talking to legacy EventBus (DEPRECATED(eventbus-compat)).
 	hbSec := disp.HeartbeatSeconds
 	if hbSec <= 0 {
 		hbSec = 15
@@ -1193,6 +1196,9 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 				return
 			case <-ticker.C:
 				g := getGrant()
+				if isNativeRealtimeGrant(g) && wsConnected.Load() {
+					continue
+				}
 				wantRenew := !g.ExpiresAt.IsZero() && time.Until(g.ExpiresAt) < 2*time.Minute
 				hCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
 				resp, hErr := c.HeartbeatDispatch(hCtx, disp.ID, disp.ViewerID, wantRenew)
@@ -1214,8 +1220,8 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 		}
 	}()
 
-	// Gentle backup backfill loop for one-shot probes in case a realtime pubsub frame is missed
-	// or EventBus publishes samples without GeoIP enrichment.
+	// Gentle backup backfill loop for one-shot probes in case WS disconnects or a legacy
+	// EventBus frame (DEPRECATED(eventbus-compat)) omits GeoIP enrichment.
 	if probeType != ProbeContinuousPing {
 		workers.Add(1)
 		go func() {
@@ -1235,7 +1241,12 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 					if done {
 						return
 					}
-					if since >= 1800*time.Millisecond || needMeta {
+					nativeLive := isNativeRealtimeGrant(getGrant()) && wsConnected.Load()
+					idleThreshold := 1800 * time.Millisecond
+					if nativeLive {
+						idleThreshold = 6 * time.Second
+					}
+					if since >= idleThreshold || needMeta {
 						fetchBackfill(runCtx, 4*time.Second)
 					}
 				}
@@ -1243,12 +1254,13 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 		}()
 	}
 
-	// Realtime WebSocket reader supporting EventBus batch frames and /v1/realtime/ws single frames.
+	// Realtime WebSocket reader: primary Go built-in WS (/realtime/ws) with temporary legacy
+	// EventBus batch-frame compatibility (DEPRECATED(eventbus-compat)).
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		backoff := time.Second
-		maxBackoff := 15 * time.Second
+		backoff := 500 * time.Millisecond
+		maxBackoff := 4 * time.Second
 		if probeType != ProbeContinuousPing {
 			maxBackoff = 2 * time.Second
 		}
@@ -1260,12 +1272,18 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 				}
 			}
 			started := time.Now()
+			nativeWS := isNativeRealtimeGrant(g)
 			sErr := c.StreamRealtime(runCtx, g, probeType, func() {
-				workers.Add(1)
-				go func() {
-					defer workers.Done()
-					fetchBackfill(runCtx, 5*time.Second)
-				}()
+				wsConnected.Store(true)
+				// Fresh Go WS probes start after subscribe and replay buffered samples inline,
+				// so only run an immediate backfill when joining an existing dispatch or on legacy EventBus.
+				if !nativeWS || disp.Joined {
+					workers.Add(1)
+					go func() {
+						defer workers.Done()
+						fetchBackfill(runCtx, 5*time.Second)
+					}()
+				}
 			}, func(ev LiveEvent) {
 				mu.Lock()
 				rs.MergeIPMeta(ev.IPMetadata)
@@ -1280,6 +1298,7 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 				}
 				mu.Unlock()
 			})
+			wsConnected.Store(false)
 			if runCtx.Err() != nil {
 				return
 			}
