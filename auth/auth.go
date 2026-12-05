@@ -1,4 +1,4 @@
-package gping
+package auth
 
 import (
 	"context"
@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/LeaflowNET/gping"
 	"github.com/gofrs/flock"
 	"github.com/zalando/go-keyring"
 	"gopkg.in/yaml.v3"
@@ -38,16 +39,16 @@ const (
 	DefaultClientID    = "leaflow-cli"
 	DefaultContextName = "default"
 	DefaultAccountBase = "https://account.leaflow.cloud"
-	DefaultPublicAPI   = "https://api.ping.je"
-	DefaultProjectAPI  = "https://ping.leaflow.cloud"
+	DefaultPublicAPI   = gping.DefaultPublicAPI
+	DefaultProjectAPI  = gping.DefaultProjectAPI
 	ScopedExchangePath = "/account/v1/projects/{projectId}/scoped-tokens"
-	EnvToken           = "LEAFLOW_TOKEN"
+	EnvToken           = gping.EnvToken
 	loginScope         = "openid profile email iam offline_access"
 	tokenExpirySkew    = 30 * time.Second
 )
 
 var (
-	ErrNoCredentials    = errors.New("not logged in")
+	ErrNoCredentials    = gping.ErrNoCredentials
 	ErrNoKeychain       = errors.New("no usable system keychain")
 	ErrNeedProject      = errors.New("no project selected; pass --project <id> or set LEAFLOW_PROJECT")
 	ErrNotAMember       = errors.New("cannot obtain a scoped token for that project; you may not be a member")
@@ -331,7 +332,7 @@ func isSecureBearerURL(raw string) bool {
 	}
 }
 
-func validateSafeHTTPURL(raw string, allowInsecure bool) error {
+func ValidateSafeHTTPURL(raw string, allowInsecure bool) error {
 	if isSecureBearerURL(raw) {
 		return nil
 	}
@@ -522,9 +523,9 @@ func randomURLString(n int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// AuthManager handles optional account tokens, IAM project scoped tokens,
+// Manager handles optional account tokens, IAM project scoped tokens,
 // PKCE browser login, headless Device Authorization Grant, and logout revocation.
-type AuthManager struct {
+type Manager struct {
 	cfg               *LeaflowConfig
 	eff               *LeaflowContext
 	contextName       string
@@ -536,7 +537,7 @@ type AuthManager struct {
 	discovered *oidcEndpoints
 }
 
-func NewAuthManager(cfg *LeaflowConfig, contextOverride, projectOverride string, client *http.Client) (*AuthManager, error) {
+func NewManager(cfg *LeaflowConfig, contextOverride, projectOverride string, client *http.Client) (*Manager, error) {
 	name := cfg.CurrentName(contextOverride)
 	if err := ValidateContextName(name); err != nil {
 		return nil, err
@@ -552,7 +553,7 @@ func NewAuthManager(cfg *LeaflowConfig, contextOverride, projectOverride string,
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &AuthManager{
+	return &Manager{
 		cfg:         cfg,
 		eff:         cfg.EffectiveContext(contextOverride, projectOverride),
 		contextName: name,
@@ -571,7 +572,7 @@ func isTokenUsable(tok string, exp time.Time) bool {
 	return time.Now().Add(tokenExpirySkew).Before(exp)
 }
 
-func (m *AuthManager) lock(ctx context.Context) func() {
+func (m *Manager) lock(ctx context.Context) func() {
 	if m.store.dir == "" {
 		return func() {}
 	}
@@ -585,7 +586,7 @@ func (m *AuthManager) lock(ctx context.Context) func() {
 	return func() { _ = fl.Unlock() }
 }
 
-func (m *AuthManager) discover(ctx context.Context) (*oidcEndpoints, error) {
+func (m *Manager) discover(ctx context.Context) (*oidcEndpoints, error) {
 	m.mu.Lock()
 	if m.discovered != nil {
 		ep := m.discovered
@@ -594,7 +595,7 @@ func (m *AuthManager) discover(ctx context.Context) (*oidcEndpoints, error) {
 	}
 	m.mu.Unlock()
 
-	if err := validateSafeHTTPURL(m.eff.Issuer, m.AllowInsecureHTTP); err != nil {
+	if err := ValidateSafeHTTPURL(m.eff.Issuer, m.AllowInsecureHTTP); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrDiscovery, err)
 	}
 	u := strings.TrimRight(m.eff.Issuer, "/") + "/.well-known/openid-configuration"
@@ -621,7 +622,7 @@ func (m *AuthManager) discover(ctx context.Context) (*oidcEndpoints, error) {
 		if strings.TrimSpace(rawEP) == "" {
 			continue
 		}
-		if err := validateSafeHTTPURL(rawEP, m.AllowInsecureHTTP); err != nil {
+		if err := ValidateSafeHTTPURL(rawEP, m.AllowInsecureHTTP); err != nil {
 			return nil, fmt.Errorf("%w: invalid endpoint: %v", ErrDiscovery, err)
 		}
 	}
@@ -631,7 +632,7 @@ func (m *AuthManager) discover(ctx context.Context) (*oidcEndpoints, error) {
 	return &ep, nil
 }
 
-func (m *AuthManager) postForm(ctx context.Context, endpoint string, form url.Values) (*oidcTokenResponse, int, error) {
+func (m *Manager) postForm(ctx context.Context, endpoint string, form url.Values) (*oidcTokenResponse, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, 0, err
@@ -650,16 +651,16 @@ func (m *AuthManager) postForm(ctx context.Context, endpoint string, form url.Va
 }
 
 // AccountToken returns a usable Keycloak account token, auto-refreshing under flock if expired.
-func (m *AuthManager) AccountToken(ctx context.Context) (string, error) {
+func (m *Manager) AccountToken(ctx context.Context) (string, error) {
 	return m.accountToken(ctx, false)
 }
 
 // ForceRefreshAccountToken forces a refresh_token exchange (e.g. after an HTTP 401 from publicapi).
-func (m *AuthManager) ForceRefreshAccountToken(ctx context.Context) (string, error) {
+func (m *Manager) ForceRefreshAccountToken(ctx context.Context) (string, error) {
 	return m.accountToken(ctx, true)
 }
 
-func (m *AuthManager) accountToken(ctx context.Context, forceRefresh bool) (string, error) {
+func (m *Manager) accountToken(ctx context.Context, forceRefresh bool) (string, error) {
 	if os.Getenv(EnvToken) != "" {
 		return "", ErrAccountTokenInCI
 	}
@@ -707,7 +708,7 @@ func (m *AuthManager) accountToken(ctx context.Context, forceRefresh bool) (stri
 		creds.RefreshToken = res.RefreshToken
 		creds.Offline = isOfflineToken(res.RefreshToken)
 	}
-	if sub := readJWTSubject(res.AccessToken); sub != "" {
+	if sub := ReadJWTSubject(res.AccessToken); sub != "" {
 		creds.Account = sub
 	}
 	if err := m.store.Save(creds); err != nil {
@@ -717,7 +718,7 @@ func (m *AuthManager) accountToken(ctx context.Context, forceRefresh bool) (stri
 }
 
 // ScopedToken returns an IAM project-scoped token (using LEAFLOW_TOKEN in CI if set).
-func (m *AuthManager) ScopedToken(ctx context.Context, projectID string) (string, error) {
+func (m *Manager) ScopedToken(ctx context.Context, projectID string) (string, error) {
 	if envTok := strings.TrimSpace(os.Getenv(EnvToken)); envTok != "" {
 		return envTok, nil
 	}
@@ -746,7 +747,7 @@ func (m *AuthManager) ScopedToken(ctx context.Context, projectID string) (string
 	}
 	base := m.eff.ResolveServiceURL("account", DefaultAccountBase)
 	target := base + strings.ReplaceAll(ScopedExchangePath, "{projectId}", url.PathEscape(pid))
-	if err := validateSafeHTTPURL(target, m.AllowInsecureHTTP); err != nil {
+	if err := ValidateSafeHTTPURL(target, m.AllowInsecureHTTP); err != nil {
 		return "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, nil)
@@ -793,7 +794,7 @@ func (m *AuthManager) ScopedToken(ctx context.Context, projectID string) (string
 }
 
 // InvalidateScopedToken clears only the cached IAM project token (never the account token).
-func (m *AuthManager) InvalidateScopedToken() {
+func (m *Manager) InvalidateScopedToken() {
 	creds, err := m.store.Load()
 	if err != nil {
 		return
@@ -805,7 +806,7 @@ func (m *AuthManager) InvalidateScopedToken() {
 }
 
 // LoginPKCE executes RFC 8252 loopback OAuth 2.0 Authorization Code + PKCE S256 login.
-func (m *AuthManager) LoginPKCE(ctx context.Context, onURL func(string)) (*Credentials, error) {
+func (m *Manager) LoginPKCE(ctx context.Context, onURL func(string)) (*Credentials, error) {
 	ep, err := m.discover(ctx)
 	if err != nil {
 		return nil, err
@@ -915,7 +916,7 @@ func (m *AuthManager) LoginPKCE(ctx context.Context, onURL func(string)) (*Crede
 }
 
 // LoginDevice executes RFC 8628 Device Authorization Grant with PKCE S256 (for SSH / headless hosts).
-func (m *AuthManager) LoginDevice(ctx context.Context, onCode func(*DeviceCode)) (*Credentials, error) {
+func (m *Manager) LoginDevice(ctx context.Context, onCode func(*DeviceCode)) (*Credentials, error) {
 	ep, err := m.discover(ctx)
 	if err != nil {
 		return nil, err
@@ -1002,8 +1003,8 @@ func (m *AuthManager) LoginDevice(ctx context.Context, onCode func(*DeviceCode))
 	}
 }
 
-func (m *AuthManager) persistLogin(res *oidcTokenResponse) (*Credentials, error) {
-	acct := readJWTSubject(res.AccessToken)
+func (m *Manager) persistLogin(res *oidcTokenResponse) (*Credentials, error) {
+	acct := ReadJWTSubject(res.AccessToken)
 	creds := &Credentials{
 		AccountToken:   res.AccessToken,
 		AccountExpires: time.Now().Add(time.Duration(res.ExpiresIn) * time.Second),
@@ -1022,7 +1023,7 @@ func (m *AuthManager) persistLogin(res *oidcTokenResponse) (*Credentials, error)
 }
 
 // Logout revokes the refresh token (RFC 7009, best-effort) and clears both keyring and file copies.
-func (m *AuthManager) Logout(ctx context.Context) error {
+func (m *Manager) Logout(ctx context.Context) error {
 	if creds, err := m.store.Load(); err == nil && creds.RefreshToken != "" {
 		revCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
@@ -1048,11 +1049,11 @@ func (m *AuthManager) Logout(ctx context.Context) error {
 	return m.store.Clear()
 }
 
-func (m *AuthManager) LoadSnapshot() (*Credentials, error) {
+func (m *Manager) LoadSnapshot() (*Credentials, error) {
 	return m.store.Load()
 }
 
-func readJWTSubject(tok string) string {
+func ReadJWTSubject(tok string) string {
 	parts := strings.Split(tok, ".")
 	if len(parts) != 3 {
 		return ""
@@ -1097,7 +1098,7 @@ func isOfflineToken(tok string) bool {
 	return strings.EqualFold(claims.Type, "Offline")
 }
 
-func isHeadlessEnv() bool {
+func IsHeadlessEnv() bool {
 	if os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_CLIENT") != "" || os.Getenv("SSH_TTY") != "" {
 		return true
 	}
@@ -1107,7 +1108,7 @@ func isHeadlessEnv() bool {
 	return false
 }
 
-func openBrowser(target string) {
+func OpenBrowser(target string) {
 	if !isSecureBearerURL(target) {
 		return
 	}
@@ -1131,3 +1132,17 @@ func resultHTML(title, detail string) string {
 		`</title><style>body{font:15px/1.6 system-ui,-apple-system,sans-serif;margin:18vh auto;max-width:28rem;text-align:center;color:#111}h1{font-size:1.25rem;font-weight:600;margin-bottom:.4rem}p{color:#555}</style></head><body><h1>` +
 		escTitle + `</h1><p>` + escDetail + `</p></body></html>`
 }
+
+var _ gping.TokenSource = (*Manager)(nil)
+
+// ContextName returns the active Leaflow configuration context name.
+func (m *Manager) ContextName() string { return m.contextName }
+
+// Effective returns the resolved context settings (issuer, client ID, project, endpoints).
+func (m *Manager) Effective() *LeaflowContext { return m.eff }
+
+// BackendName reports which credential store backend is active ("keychain" or "file").
+func (m *Manager) BackendName() string { return m.store.BackendName() }
+
+// Path returns the resolved filesystem path backing this config file.
+func (c *LeaflowConfig) Path() string { return c.path }

@@ -1,4 +1,4 @@
-package gping
+package cli
 
 import (
 	"context"
@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/LeaflowNET/gping/auth"
 	"github.com/spf13/pflag"
 )
 
@@ -105,7 +106,7 @@ func buildUninstallPlan(argv0, explicitBinary string, extraDirs []string, cf com
 	}
 	sort.Strings(links)
 
-	cfgDir, _ := ConfigDir()
+	cfgDir, _ := auth.ConfigDir()
 	cfgPath := strings.TrimSpace(cf.configPath)
 	if cfgPath == "" {
 		cfgPath = strings.TrimSpace(os.Getenv("LEAFLOW_CONFIG"))
@@ -113,14 +114,14 @@ func buildUninstallPlan(argv0, explicitBinary string, extraDirs []string, cf com
 	if cfgPath == "" && cfgDir != "" {
 		cfgPath = filepath.Join(cfgDir, "config.yaml")
 	}
-	ctxName := DefaultContextName
-	if cfg, cErr := LoadConfig(cf.configPath); cErr == nil {
+	ctxName := auth.DefaultContextName
+	if cfg, cErr := auth.LoadConfig(cf.configPath); cErr == nil {
 		ctxName = cfg.CurrentName(cf.ctxName)
 	} else if strings.TrimSpace(cf.ctxName) != "" {
 		ctxName = strings.TrimSpace(cf.ctxName)
 	}
 
-	if err := ValidateContextName(ctxName); err != nil {
+	if err := auth.ValidateContextName(ctxName); err != nil {
 		return nil, err
 	}
 	if purgeConfig {
@@ -176,7 +177,7 @@ func executeGpingUninstall(ctx context.Context, plan *uninstallPlan, cf commonFl
 		fmt.Fprintf(stdout, "  [binary]  %s\n", plan.RealBinary)
 		if plan.PurgeAuth {
 			fmt.Fprintf(stdout, "  [auth]    shared leaflow credentials for context %q (keyring %q + credentials/%s.json)\n",
-				plan.ContextName, KeyringService, plan.ContextName)
+				plan.ContextName, auth.KeyringService, plan.ContextName)
 		} else {
 			fmt.Fprintf(stdout, "  [keep]    shared leaflow credentials & %s (pass --purge-auth or --purge to remove)\n", plan.ConfigPath)
 		}
@@ -247,15 +248,15 @@ func executeGpingUninstall(ctx context.Context, plan *uninstallPlan, cf commonFl
 		return ExitPartial
 	}
 
-	var loadedCfg *LeaflowConfig
+	var loadedCfg *auth.LeaflowConfig
 	var cfgLoadErr error
 	if plan.PurgeAuth || plan.PurgeConfig {
-		loadedCfg, cfgLoadErr = LoadConfig(cf.configPath)
+		loadedCfg, cfgLoadErr = auth.LoadConfig(cf.configPath)
 	}
 
 	if plan.PurgeAuth {
 		if cfgLoadErr == nil {
-			if mgr, mErr := NewAuthManager(loadedCfg, cf.ctxName, cf.projectID, nil); mErr == nil {
+			if mgr, mErr := auth.NewManager(loadedCfg, cf.ctxName, cf.projectID, nil); mErr == nil {
 				mgr.AllowInsecureHTTP = cf.allowInsecureHTTP
 				if lErr := mgr.Logout(ctx); lErr != nil {
 					errs = append(errs, fmt.Sprintf("clear credentials: %v", lErr))
@@ -267,7 +268,7 @@ func executeGpingUninstall(ctx context.Context, plan *uninstallPlan, cf commonFl
 			}
 		} else {
 			errs = append(errs, fmt.Sprintf("load config %s for remote token revocation: %v (clearing local credential store anyway)", plan.ConfigPath, cfgLoadErr))
-			if store, sErr := NewCredentialStore(plan.ContextName, StorageAuto); sErr == nil {
+			if store, sErr := auth.NewCredentialStore(plan.ContextName, auth.StorageAuto); sErr == nil {
 				if cErr := store.Clear(); cErr != nil {
 					errs = append(errs, fmt.Sprintf("clear local credentials: %v", cErr))
 				} else {
@@ -318,7 +319,7 @@ func executeGpingUninstall(ctx context.Context, plan *uninstallPlan, cf commonFl
 	return ExitOK
 }
 
-func findOtherContexts(cfg *LeaflowConfig, cfgDir, current string) []string {
+func findOtherContexts(cfg *auth.LeaflowConfig, cfgDir, current string) []string {
 	seen := make(map[string]struct{})
 	if cfg != nil {
 		for name := range cfg.Contexts {

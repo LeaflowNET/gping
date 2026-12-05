@@ -5,11 +5,11 @@ package main
 import (
 	"os"
 
-	"github.com/LeaflowNET/gping/internal/gping"
+	"github.com/LeaflowNET/gping/internal/cli"
 )
 
 var version = "dev"
 
 func main() {
-	os.Exit(gping.Main(os.Args, version, os.Stdin, os.Stdout, os.Stderr))
+	os.Exit(cli.Main(os.Args, version, os.Stdin, os.Stdout, os.Stderr))
 }

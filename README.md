@@ -1,6 +1,6 @@
 # gping
 
-Multi-call global network diagnostics CLI suite for [ping.je](https://ping.je) and Leaflow Ping (`gping`, `ghttp`, `gmtr`, `gtcp`, `gdns`).
+Multi-call global network diagnostics CLI suite (`gping`, `ghttp`, `gmtr`, `gtcp`, `gdns`) and pure-Go SDK for [ping.je](https://ping.je) and Leaflow Ping.
 
 `gping` is a pure API client targeting the public [ping.je](https://ping.je) API (`https://api.ping.je`) and the commercial Leaflow Ping API (`https://ping.leaflow.cloud`). Login state is shared seamlessly with the [`leaflow`](https://github.com/LeaflowNET/leaflow) CLI (`~/.config/leaflow/config.yaml` and OS keychain).
 
@@ -85,7 +85,80 @@ gdns @1.1.1.1:853 one.one.one.one HTTPS --dot
 gping nodes
 ```
 
-## Authentication
+## Go SDK
+
+The root package `github.com/LeaflowNET/gping` is a lightweight pure-Go HTTP/WebSocket SDK with **no** CLI, terminal, or OS keychain dependencies:
+
+```sh
+go get github.com/LeaflowNET/gping@latest
+```
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/LeaflowNET/gping"
+)
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	client := gping.NewClient()
+	res, err := client.Ping(ctx, "1.1.1.1",
+		gping.WithCountries("HK", "JP", "SG"),
+		gping.WithMaxNodes(5),
+		gping.WithCount(4),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("%d/%d ok · %s\n", res.Summary.Succeeded, res.Summary.Dispatched, res.WebURL)
+}
+```
+
+### Streaming Samples & Shorthand Helpers
+
+`Client` provides `Ping`, `HTTP`, `MTR`, `TCP`, `DNS`, and generic `Run`, as well as low-level API methods (`ListNodes`, `CreateDispatch`, `GetDispatchSamples`, `HeartbeatDispatch`, `CloseDispatch`, `StreamRealtime`, `BuildWebURL`):
+
+```go
+res, err := client.Run(ctx, gping.DispatchRequest{
+	ProbeType: gping.ProbeHTTP,
+	Target:    "https://example.com",
+	Options:   &gping.DispatchOptions{HTTPVersion: "http3"},
+}, gping.WithOnSample(func(sm gping.NodeSample, state *gping.RunState) {
+	fmt.Printf("%s ok=%v terminal=%v\n", state.NodeDisplayName(sm.NodeID), sm.Succeeded, sm.Terminal)
+}))
+```
+
+### Shared Leaflow Auth (`github.com/LeaflowNET/gping/auth`)
+
+Pass `gping.WithToken(tok)` or `gping.WithProject(projectID, scopedToken)` for static tokens, or wire the optional `auth` package to reuse `~/.config/leaflow` credentials:
+
+```go
+cfg, err := auth.LoadConfig("")
+mgr, err := auth.NewManager(cfg, "", "", nil)
+client := gping.NewClient(gping.WithTokenSource(mgr))
+```
+
+## Package Layout
+
+```text
+.
+├── *.go               # Public root SDK (github.com/LeaflowNET/gping) — zero CLI/keyring deps
+├── auth/              # Optional public auth package (github.com/LeaflowNET/gping/auth)
+├── cmd/gping/         # Thin CLI entrypoint
+└── internal/
+    ├── cli/           # Protected multi-call flag parsing & subcommands
+    └── render/        # Protected ANSI live TUI, stream & Markdown formatters
+```
+
+## Authentication (CLI)
 
 Anonymous probing works out of the box against `https://api.ping.je`.
 
@@ -109,7 +182,7 @@ In CI, pass an IAM scoped token via `LEAFLOW_TOKEN` (or `--token`). Pass `--anon
 ## Exit Codes
 
 - `0` — All dispatched nodes succeeded
-- `1` — Partial or full probe failure
+- `1` — Partial failure, packet loss, timeout, or cancellation
 - `2` — Usage / configuration / client error
 
 ## Uninstall
@@ -125,6 +198,10 @@ Or via the installer script:
 ```sh
 curl -fsSL https://raw.githubusercontent.com/LeaflowNET/gping/main/install.sh | sh -s -- --uninstall
 ```
+
+---
+
+*ping.je invites you to join the global probe network — https://ping.je/account*
 
 ## License
 

@@ -1,0 +1,1943 @@
+// Package render provides background-neutral ANSI live rendering, append-only stream
+// formatting, and GitHub-flavored Markdown tables for the gping CLI.
+package render
+
+import (
+	"fmt"
+	"io"
+	"math"
+	"net/netip"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/LeaflowNET/gping"
+	"github.com/mattn/go-runewidth"
+)
+
+// Background-neutral foreground-only ANSI codes (no 48;* backgrounds, no double-dimming).
+const (
+	ansiReset     = "\x1b[0m"
+	ansiBold      = "\x1b[1m"
+	ansiUnderline = "\x1b[4m"
+	ansiCyan      = "\x1b[38;5;45m"
+	ansiBlue      = "\x1b[38;5;75m"
+	ansiViolet    = "\x1b[38;5;141m"
+	ansiEmerald   = "\x1b[38;5;42m"
+	ansiLime      = "\x1b[38;5;113m"
+	ansiAmber     = "\x1b[38;5;214m"
+	ansiOrange    = "\x1b[38;5;208m"
+	ansiCoral     = "\x1b[38;5;203m"
+	ansiHeader    = "\x1b[38;5;249m"
+	ansiMuted     = "\x1b[38;5;245m"
+	ansiTrack     = "\x1b[38;5;241m"
+	ansiCursorOff = "\x1b[?25l"
+	ansiCursorOn  = "\x1b[?25h"
+	ansiAltOn     = "\x1b[?1049h\x1b[H"
+	ansiAltOff    = "\x1b[?1049l"
+)
+
+var sparkBlocks = []rune{'▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'}
+
+// LiveRenderer performs flicker-free inline ANSI redraws (or --alt-screen) with guaranteed cursor restore.
+type LiveRenderer struct {
+	mu         sync.Mutex
+	w          io.Writer
+	color      bool
+	altScreen  bool
+	width      int
+	prevLines  int
+	active     bool
+	ended      bool
+	cursorHide bool
+}
+
+// NewLiveRenderer constructs a terminal renderer targeting w with initial column width.
+func NewLiveRenderer(w io.Writer, color, altScreen bool, width int) *LiveRenderer {
+	if width <= 0 {
+		width = 112
+	}
+	return &LiveRenderer{w: w, color: color, altScreen: altScreen, width: width}
+}
+
+// Width returns the current tracked terminal width in columns.
+func (lr *LiveRenderer) Width() int {
+	lr.mu.Lock()
+	w := lr.width
+	lr.mu.Unlock()
+	return w
+}
+
+// SetWidth updates the terminal width after a resize event.
+func (lr *LiveRenderer) SetWidth(w int) {
+	if w >= 40 {
+		lr.mu.Lock()
+		lr.width = w
+		lr.mu.Unlock()
+	}
+}
+
+// Begin hides the cursor and enters the alternate screen buffer when configured.
+func (lr *LiveRenderer) Begin() {
+	lr.mu.Lock()
+	defer lr.mu.Unlock()
+	lr.ended = false
+	lr.beginLocked()
+}
+
+func (lr *LiveRenderer) beginLocked() {
+	if lr.active {
+		return
+	}
+	lr.active = true
+	if lr.altScreen {
+		_, _ = io.WriteString(lr.w, ansiAltOn)
+	}
+	_, _ = io.WriteString(lr.w, ansiCursorOff)
+	lr.cursorHide = true
+}
+
+// Draw rewrites the live region in place without scrolling history.
+func (lr *LiveRenderer) Draw(frame string) {
+	lr.mu.Lock()
+	defer lr.mu.Unlock()
+	if lr.ended {
+		return
+	}
+	lr.drawLocked(frame)
+}
+
+func (lr *LiveRenderer) drawLocked(frame string) {
+	if !lr.active {
+		lr.beginLocked()
+	}
+	lines := strings.Split(strings.TrimSuffix(frame, "\n"), "\n")
+	var b strings.Builder
+	if lr.altScreen {
+		b.WriteString("\x1b[H")
+	} else if lr.prevLines > 0 {
+		fmt.Fprintf(&b, "\x1b[%dA\r", lr.prevLines)
+	}
+	for _, ln := range lines {
+		b.WriteString("\x1b[2K")
+		b.WriteString(ln)
+		b.WriteByte('\n')
+	}
+	b.WriteString("\x1b[J")
+	_, _ = io.WriteString(lr.w, b.String())
+	lr.prevLines = countPhysicalLines(lines, lr.width)
+}
+
+// End renders finalFrame (if non-empty) and restores cursor visibility and screen state.
+func (lr *LiveRenderer) End(finalFrame string) {
+	lr.mu.Lock()
+	defer lr.mu.Unlock()
+	lr.ended = true
+	if !lr.active {
+		return
+	}
+	if lr.altScreen {
+		_, _ = io.WriteString(lr.w, ansiAltOff)
+		if lr.cursorHide {
+			_, _ = io.WriteString(lr.w, ansiCursorOn)
+			lr.cursorHide = false
+		}
+		if finalFrame != "" {
+			_, _ = io.WriteString(lr.w, finalFrame)
+			if !strings.HasSuffix(finalFrame, "\n") {
+				_, _ = io.WriteString(lr.w, "\n")
+			}
+		}
+	} else {
+		if finalFrame != "" {
+			lr.drawLocked(finalFrame)
+		}
+		if lr.cursorHide {
+			_, _ = io.WriteString(lr.w, ansiCursorOn)
+			lr.cursorHide = false
+		}
+	}
+	lr.active = false
+}
+
+// RenderFrame renders the header, sleek hairline progress bar, probe table, summary footer,
+// canonical ping.je link, and English network invitation. Zero spinning circles or stipple blocks.
+func RenderFrame(rs *gping.RunState, color bool, width int) string {
+	if width <= 0 {
+		width = 112
+	}
+	c := styler{on: color}
+	var b strings.Builder
+
+	// Header line
+	cmdTag := probeBadge(rs.ProbeType)
+	target := rs.Target
+	if rs.Dispatch != nil && rs.Dispatch.CanonicalTarget != "" && rs.Dispatch.CanonicalTarget != rs.Target {
+		target = fmt.Sprintf("%s %s", rs.Target, c.muted("("+rs.Dispatch.CanonicalTarget+")"))
+	}
+	modeTag := string(rs.CallerMode)
+	if rs.CallerMode == gping.CallerCommercial && rs.ProjectID != "" {
+		modeTag = "project:" + gping.ShortID(rs.ProjectID)
+	}
+	elapsed := formatElapsed(rs.Elapsed())
+	joinedTag := ""
+	if rs.Dispatch != nil && rs.Dispatch.Joined {
+		joinedTag = "  " + c.wrap(ansiCyan, "⚡ joined")
+	}
+	savedTag := ""
+	if rs.Dispatch != nil && rs.Dispatch.Saved {
+		savedTag = "  " + c.wrap(ansiViolet, "● saved")
+	}
+	fmt.Fprintf(&b, "%s  %s  %s  %s%s%s\n",
+		c.bold(c.wrap(ansiCyan, "ping.je")),
+		c.bold(c.wrap(ansiBlue, cmdTag)),
+		c.bold(target),
+		c.muted("· "+modeTag+" · "+elapsed),
+		joinedTag,
+		savedTag,
+	)
+
+	// Preparing stage before dispatch response arrives
+	if rs.Dispatch == nil {
+		badge := c.wrap(ansiCyan, padRight("▸ INIT", 9))
+		bar := renderScanBar(22, rs.Tick, color)
+		if rs.Done {
+			badge = c.wrap(ansiAmber, padRight("■ STOPPED", 9))
+			bar = c.track(strings.Repeat("─", 22))
+		}
+		fmt.Fprintf(&b, "%s  %s  %s\n", badge, bar, c.muted(rs.StatusText))
+		return b.String()
+	}
+
+	sum := rs.ComputeSummary()
+	if rs.ProbeType == gping.ProbeContinuousPing {
+		badge := c.wrap(ansiCyan, padRight("▸ LIVE", 9))
+		bar := renderScanBar(22, rs.Tick, color)
+		tail := " · Ctrl+C to stop"
+		if rs.Done {
+			badge = c.wrap(ansiAmber, padRight("■ STOPPED", 9))
+			bar = renderSegmentedBar(sum.Succeeded, sum.TotalFailed(), sum.Cancelled, sum.Dispatched, 22, color)
+			tail = ""
+		}
+		fmt.Fprintf(&b, "%s  %s  %s\n",
+			badge, bar,
+			c.muted(fmt.Sprintf("%d nodes · ok %d/%d · loss %.1f%%%s",
+				sum.Dispatched, sum.Succeeded, sum.Dispatched, sum.AvgLossRate*100, tail)),
+		)
+	} else {
+		badge := renderStatusBadge(rs, sum, c)
+		pbar := renderProgressBar(rs, sum, 22, color)
+		metrics := formatHeaderMetrics(rs, sum, c)
+		fmt.Fprintf(&b, "%s  %s  %s\n", badge, pbar, metrics)
+	}
+
+	var ruleW int
+	switch rs.ProbeType {
+	case gping.ProbePing:
+		ruleW = renderPingTable(&b, rs, c, width)
+	case gping.ProbeContinuousPing:
+		ruleW = renderContinuousPingTable(&b, rs, c, width)
+	case gping.ProbeHTTP:
+		ruleW = renderHTTPTable(&b, rs, c, width)
+	case gping.ProbeTCP:
+		ruleW = renderTCPTable(&b, rs, c, width)
+	case gping.ProbeDNS:
+		ruleW = renderDNSTable(&b, rs, c, width)
+	case gping.ProbeMTR:
+		ruleW = renderMTRTables(&b, rs, c, width)
+	default:
+		ruleW = renderPingTable(&b, rs, c, width)
+	}
+
+	if sum.Reported > 0 || rs.Done {
+		renderSummaryFooter(&b, rs, sum, c, ruleW)
+	}
+	return b.String()
+}
+
+func renderStatusBadge(rs *gping.RunState, sum gping.Summary, c styler) string {
+	if !rs.Done {
+		return c.wrap(ansiCyan, padRight("▸ LIVE", 9))
+	}
+	if rs.Cancelled {
+		return c.wrap(ansiAmber, padRight("■ STOPPED", 9))
+	}
+	if sum.Dispatched > 0 && sum.Succeeded == sum.Dispatched && sum.TotalFailed() == 0 && sum.AvgLossRate < 0.0001 {
+		return c.wrap(ansiEmerald, padRight("● DONE", 9))
+	}
+	if sum.Succeeded > 0 {
+		return c.wrap(ansiAmber, padRight("▲ PARTIAL", 9))
+	}
+	return c.wrap(ansiCoral, padRight("✖ FAILED", 9))
+}
+
+func formatHeaderMetrics(rs *gping.RunState, sum gping.Summary, c styler) string {
+	var parts []string
+	if !rs.Done {
+		parts = append(parts, fmt.Sprintf("%d/%d done", sum.Terminal, sum.Dispatched))
+		if sum.InFlight > 0 {
+			parts = append(parts, c.wrap(ansiCyan, fmt.Sprintf("%d active", sum.InFlight)))
+		}
+		if sum.Failed > 0 {
+			parts = append(parts, c.wrap(ansiCoral, fmt.Sprintf("%d fail", sum.Failed)))
+		}
+		if sum.AvgMs != nil {
+			parts = append(parts, "avg "+c.rtt(sum.AvgMs, fmtMs(*sum.AvgMs)))
+		}
+		return strings.Join(parts, c.muted(" · "))
+	}
+
+	okTxt := fmt.Sprintf("%d/%d ok", sum.Succeeded, sum.Dispatched)
+	if sum.Dispatched > 0 && sum.Succeeded == sum.Dispatched && sum.TotalFailed() == 0 {
+		okTxt = c.wrap(ansiEmerald, okTxt)
+	} else if sum.Succeeded == 0 {
+		okTxt = c.wrap(ansiCoral, okTxt)
+	}
+	parts = append(parts, okTxt)
+	if sum.Failed > 0 {
+		parts = append(parts, c.wrap(ansiCoral, fmt.Sprintf("%d fail", sum.Failed)))
+	}
+	if sum.TimedOut > 0 {
+		parts = append(parts, c.wrap(ansiCoral, fmt.Sprintf("%d timeout", sum.TimedOut)))
+	}
+	if sum.Cancelled > 0 {
+		parts = append(parts, c.wrap(ansiAmber, fmt.Sprintf("%d cancelled", sum.Cancelled)))
+	}
+	if sum.Dispatched > 0 {
+		pct := math.Round(sum.SuccessRate * 100)
+		parts = append(parts, c.muted(fmt.Sprintf("%.0f%%", pct)))
+	}
+	if sum.AvgMs != nil {
+		parts = append(parts, "avg "+c.bold(c.rtt(sum.AvgMs, fmtMs(*sum.AvgMs))))
+	}
+	return strings.Join(parts, c.muted(" · "))
+}
+
+func writeRule(b *strings.Builder, c styler, w int) {
+	if w < 40 {
+		w = 40
+	}
+	b.WriteString(c.track(strings.Repeat("─", w)))
+	b.WriteByte('\n')
+}
+
+func clampWidth(width, minW, maxW int) int {
+	if width < minW {
+		return minW
+	}
+	if width > maxW {
+		return maxW
+	}
+	return width
+}
+
+func renderPingTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
+	compact := width < 100
+	nodeW, carW, ipW, barW := 24, 15, 34, 16
+	if compact {
+		nodeW, carW, ipW, barW = 18, 10, 20, 10
+	} else if width > 120 {
+		extra := min(width-120, 34)
+		ipW += extra / 2
+		nodeW += (extra * 3) / 10
+		carW += extra - extra/2 - (extra*3)/10
+	}
+	// Fixed numeric columns: icon(2) + nodeW + 2 + carW + 2 + ipW + 2 + 6 + 2 + 7 + 2 + 7 + 2 + 7 + 2 + barW
+	totalW := clampWidth(2+nodeW+2+carW+2+ipW+2+6+2+7+2+7+2+7+2+barW, 60, width)
+	maxRtt := maxObservedRTT(rs)
+	expectedCount := rs.ExpectedPingCount()
+
+	writeRule(b, c, totalW)
+	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s\n",
+		c.header(padRight("NODE", nodeW)),
+		c.header(padRight("CARRIER", carW)),
+		c.header(padRight("RESOLVED IP / GEO", ipW)),
+		c.header(padLeft("LOSS", 6)),
+		c.header(padLeft("MIN", 7)),
+		c.header(padLeft("AVG", 7)),
+		c.header(padLeft("MAX", 7)),
+		c.header(padRight("RTT", barW)),
+	)
+	writeRule(b, c, totalW)
+
+	for _, id := range rs.SortedNodeIDs() {
+		car := c.muted(padRight(truncateWidth(rs.CarrierLabel(id), carW), carW))
+		sm, ok := rs.Samples[id]
+		if !ok {
+			if rs.Done {
+				icon := c.wrap(ansiCoral, "✖")
+				lossCol := c.wrap(ansiCoral, padLeft("100%", 6))
+				statusTxt := c.wrap(ansiCoral, "× timeout")
+				if rs.Cancelled {
+					icon = c.wrap(ansiAmber, "○")
+					lossCol = c.muted(padLeft("—", 6))
+					statusTxt = c.wrap(ansiAmber, "cancelled")
+				}
+				fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s  %s  %s\n",
+					icon,
+					formatNodeCell(rs, id, nodeW, c),
+					car,
+					c.muted(padRight("—", ipW)),
+					lossCol,
+					c.muted(padLeft("—", 7)),
+					c.muted(padLeft("—", 7)),
+					c.muted(padLeft("—", 7)),
+					statusTxt,
+				)
+				continue
+			}
+			fmt.Fprintf(b, "%s %s  %s  %s\n",
+				c.muted("·"),
+				formatNodeCell(rs, id, nodeW, c),
+				car,
+				renderScanBar(min(18, ipW), rs.Tick, c.on),
+			)
+			continue
+		}
+
+		// Failed sample (terminal error, 100% loss, or finalized non-terminal with 0 replies)
+		if sm.Ping == nil || rs.NodeEffectiveFailed(sm) {
+			icon := c.wrap(ansiCoral, "✖")
+			lossStr := "100%"
+			if sm.Ping != nil {
+				lossStr = fmt.Sprintf("%.0f%%", sm.Ping.PacketLossRate*100)
+			}
+			errTxt := pingFailureText(rs, sm)
+			style := ansiCoral
+			if !sm.Terminal && rs.Done && rs.Cancelled {
+				icon = c.wrap(ansiAmber, "○")
+				style = ansiAmber
+			}
+			ipStr := formatIPWithMeta(rs, gping.SampleResolvedIP(sm), compact, ipW)
+			fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s  %s  %s\n",
+				icon,
+				formatNodeCell(rs, id, nodeW, c),
+				car,
+				c.muted(padRight(truncateWidth(ipStr, ipW), ipW)),
+				c.wrap(style, padLeft(lossStr, 6)),
+				c.muted(padLeft("—", 7)),
+				c.muted(padLeft("—", 7)),
+				c.muted(padLeft("—", 7)),
+				c.wrap(style, truncateWidth(errTxt, max(barW, 18))),
+			)
+			continue
+		}
+
+		p := sm.Ping
+		ipStr := formatIPWithMeta(rs, gping.DerefString(p.ResolvedIP), compact, ipW)
+		ipCol := padRight(truncateWidth(ipStr, ipW), ipW)
+		lossCol := colorLoss(c, p.PacketLossRate, padLeft(fmt.Sprintf("%.0f%%", p.PacketLossRate*100), 6))
+
+		// In-flight with 0 replies so far (packet 1 lost, remaining packets still probing)
+		if !sm.Terminal && !rs.Done && p.ReceivedCount == 0 {
+			prog := fmt.Sprintf("probing %d/%d", p.SentCount, expectedCount)
+			fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s  %s  %s\n",
+				c.wrap(ansiAmber, "◦"),
+				formatNodeCell(rs, id, nodeW, c),
+				car,
+				c.muted(ipCol),
+				lossCol,
+				c.muted(padLeft("—", 7)),
+				c.muted(padLeft("—", 7)),
+				c.muted(padLeft("—", 7)),
+				c.muted(prog),
+			)
+			continue
+		}
+
+		icon := c.wrap(ansiEmerald, "●")
+		if !sm.Terminal && !rs.Done {
+			icon = c.wrap(ansiCyan, "◦")
+		} else if p.PacketLossRate > 0 {
+			icon = c.wrap(ansiAmber, "▲")
+		}
+
+		var bar string
+		if !sm.Terminal && !rs.Done && expectedCount > 1 && p.SentCount > 0 && int(p.SentCount) < expectedCount {
+			tag := fmt.Sprintf(" %d/%d", p.SentCount, expectedCount)
+			bW := max(4, barW-runewidth.StringWidth(tag))
+			bar = renderRTTBar(p.AvgMs, maxRtt, bW, c.on) + c.muted(tag)
+		} else {
+			bar = renderRTTBar(p.AvgMs, maxRtt, barW, c.on)
+		}
+		fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s  %s  %s\n",
+			icon,
+			formatNodeCell(rs, id, nodeW, c),
+			car,
+			ipCol,
+			lossCol,
+			c.rtt(p.MinMs, padLeft(optMs(p.MinMs), 7)),
+			c.bold(c.rtt(p.AvgMs, padLeft(optMs(p.AvgMs), 7))),
+			c.rtt(p.MaxMs, padLeft(optMs(p.MaxMs), 7)),
+			bar,
+		)
+	}
+	return totalW
+}
+
+func pingFailureText(rs *gping.RunState, sm gping.NodeSample) string {
+	code := gping.DerefString(sm.ErrorCode)
+	msg := gping.DerefString(sm.ErrorMessage)
+	if code != "" || msg != "" {
+		return "× " + sampleErrorText(sm)
+	}
+	if sm.Ping != nil && sm.Ping.SentCount > 0 && sm.Ping.ReceivedCount == 0 {
+		if !sm.Terminal && rs.Done {
+			if rs.Cancelled {
+				return fmt.Sprintf("cancelled (0/%d)", sm.Ping.SentCount)
+			}
+			return fmt.Sprintf("× timeout (0/%d)", sm.Ping.SentCount)
+		}
+		return fmt.Sprintf("× no reply (0/%d)", sm.Ping.SentCount)
+	}
+	return "× failed"
+}
+
+func renderContinuousPingTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
+	nodeW, carW, ipW, sparkW := 22, 13, 24, 24
+	if width < 102 {
+		nodeW, carW, ipW, sparkW = 16, 10, 16, 14
+	} else if width > 122 {
+		extra := min(width-122, 28)
+		sparkW += extra / 2
+		ipW += extra - extra/2
+	}
+	totalW := clampWidth(2+nodeW+2+carW+2+ipW+2+4+2+6+2+7+2+7+2+sparkW, 60, width)
+	writeRule(b, c, totalW)
+	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s\n",
+		c.header(padRight("NODE", nodeW)),
+		c.header(padRight("CARRIER", carW)),
+		c.header(padRight("RESOLVED IP", ipW)),
+		c.header(padLeft("SNT", 4)),
+		c.header(padLeft("LOSS", 6)),
+		c.header(padLeft("LAST", 7)),
+		c.header(padLeft("AVG", 7)),
+		c.header(padRight("HISTORY", sparkW)),
+	)
+	writeRule(b, c, totalW)
+
+	for _, id := range rs.SortedNodeIDs() {
+		car := c.muted(padRight(truncateWidth(rs.CarrierLabel(id), carW), carW))
+		sm, ok := rs.Samples[id]
+		if !ok {
+			fmt.Fprintf(b, "%s %s  %s  %s\n",
+				pendingIcon(rs, c),
+				formatNodeCell(rs, id, nodeW, c),
+				car,
+				renderPendingCell(rs, min(16, ipW), c),
+			)
+			continue
+		}
+		hist := rs.History[id]
+		sent := len(hist)
+		var lost, okCnt int
+		var sum float64
+		for _, p := range hist {
+			if p.Lost || p.RttMs == nil {
+				lost++
+			} else {
+				sum += *p.RttMs
+				okCnt++
+			}
+		}
+		var lossRate float64
+		if sent > 0 {
+			lossRate = float64(lost) / float64(sent)
+		}
+		var avgPtr *float64
+		if okCnt > 0 {
+			v := sum / float64(okCnt)
+			avgPtr = &v
+		}
+		var lastPtr *float64
+		if sm.ContinuousPing != nil && !sm.ContinuousPing.Lost {
+			lastPtr = sm.ContinuousPing.RttMs
+		}
+		lastTxt := optMs(lastPtr)
+		if sm.ContinuousPing != nil && sm.ContinuousPing.Lost {
+			lastTxt = "loss"
+		}
+		icon := c.wrap(ansiEmerald, "●")
+		if lossRate >= 1.0 && sent > 0 {
+			icon = c.wrap(ansiCoral, "✖")
+		} else if lossRate > 0 {
+			icon = c.wrap(ansiAmber, "▲")
+		}
+		ipCol := padRight(truncateWidth(formatIPWithMeta(rs, gping.SampleResolvedIP(sm), true, ipW), ipW), ipW)
+		fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s  %s  %s\n",
+			icon,
+			formatNodeCell(rs, id, nodeW, c),
+			car, ipCol,
+			padLeft(fmt.Sprintf("%d", sent), 4),
+			colorLoss(c, lossRate, padLeft(fmt.Sprintf("%.0f%%", lossRate*100), 6)),
+			c.bold(c.rtt(lastPtr, padLeft(lastTxt, 7))),
+			c.rtt(avgPtr, padLeft(optMs(avgPtr), 7)),
+			renderSparkline(hist, sparkW, c),
+		)
+	}
+	return totalW
+}
+
+func renderHTTPTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
+	compact := width < 112
+	nodeW, ipW, wfW := 22, 28, 16
+	if compact {
+		nodeW, ipW, wfW = 16, 18, 10
+	} else if width > 128 {
+		extra := min(width-128, 28)
+		ipW += extra / 2
+		nodeW += (extra * 3) / 10
+		wfW += extra - extra/2 - (extra*3)/10
+	}
+	totalW := clampWidth(2+nodeW+2+4+2+5+2+ipW+2+6+2+6+2+6+2+7+2+7+2+wfW, 60, width)
+	maxTotal := maxObservedRTT(rs)
+
+	writeRule(b, c, totalW)
+	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s  %s  %s\n",
+		c.header(padRight("NODE", nodeW)),
+		c.header(padLeft("CODE", 4)),
+		c.header(padRight("PROTO", 5)),
+		c.header(padRight("RESOLVED IP / GEO", ipW)),
+		c.header(padLeft("DNS", 6)),
+		c.header(padLeft("TCP", 6)),
+		c.header(padLeft("TLS", 6)),
+		c.header(padLeft("TTFB", 7)),
+		c.header(padLeft("TOTAL", 7)),
+		c.header(padRight("WATERFALL", wfW)),
+	)
+	writeRule(b, c, totalW)
+
+	var firstTLS *gping.HTTPTLSInfo
+	for _, id := range rs.SortedNodeIDs() {
+		sm, ok := rs.Samples[id]
+		if !ok {
+			if rs.Done {
+				tag := c.wrap(ansiCoral, padLeft("TIME", 4))
+				if rs.Cancelled {
+					tag = c.wrap(ansiAmber, padLeft("STOP", 4))
+				}
+				fmt.Fprintf(b, "%s %s  %s  %s\n",
+					pendingIcon(rs, c),
+					formatNodeCell(rs, id, nodeW, c),
+					tag,
+					renderPendingCell(rs, 16, c),
+				)
+				continue
+			}
+			fmt.Fprintf(b, "%s %s  %s\n",
+				c.muted("·"),
+				formatNodeCell(rs, id, nodeW, c),
+				renderScanBar(16, rs.Tick, c.on),
+			)
+			continue
+		}
+		if sm.HTTP == nil || !sm.Succeeded {
+			fmt.Fprintf(b, "%s %s  %s  %s\n",
+				c.wrap(ansiCoral, "✖"),
+				formatNodeCell(rs, id, nodeW, c),
+				c.wrap(ansiCoral, " ERR"),
+				c.wrap(ansiCoral, "× "+sampleErrorText(sm)),
+			)
+			continue
+		}
+		h := sm.HTTP
+		if firstTLS == nil && h.TLS != nil {
+			firstTLS = h.TLS
+		}
+		icon := c.wrap(ansiEmerald, "●")
+		if h.StatusCode >= 400 && h.StatusCode < 500 {
+			icon = c.wrap(ansiAmber, "▲")
+		} else if h.StatusCode >= 500 {
+			icon = c.wrap(ansiCoral, "✖")
+		}
+		proto := shortProto(h.Protocol)
+		ipCol := padRight(truncateWidth(formatIPWithMeta(rs, gping.DerefString(h.ResolvedIP), compact, ipW), ipW), ipW)
+		fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s  %s  %s  %s  %s\n",
+			icon,
+			formatNodeCell(rs, id, nodeW, c),
+			colorHTTPStatus(c, h.StatusCode),
+			c.muted(padRight(proto, 5)),
+			ipCol,
+			c.muted(padLeft(optMsShort(h.DNSMs), 6)),
+			c.muted(padLeft(optMsShort(h.TCPMs), 6)),
+			c.muted(padLeft(optMsShort(h.TLSMs), 6)),
+			c.rtt(h.TtfbMs, padLeft(optMs(h.TtfbMs), 7)),
+			c.bold(c.rtt(h.TotalMs, padLeft(optMs(h.TotalMs), 7))),
+			renderHTTPWaterfall(h, maxTotal, wfW, c.on),
+		)
+		if rs.Verbose {
+			sizeTxt := formatBodySize(h.BodyBytes, h.ContentLength)
+			fmt.Fprintf(b, "    %s %s · %s · redirects=%d\n",
+				c.muted("↳"), c.muted(h.FinalURL), c.muted(sizeTxt), h.RedirectCount)
+		}
+	}
+	if firstTLS != nil && (rs.Verbose || len(rs.Order) <= 8) {
+		fmt.Fprintf(b, "\n%s  %s · %s · issuer=%s · expires=%s\n",
+			c.header("tls    "),
+			firstTLS.Version,
+			firstTLS.CipherSuite,
+			truncateWidth(firstTLS.Issuer, 44),
+			firstTLS.NotAfter.Format("2006-01-02"),
+		)
+	}
+	return totalW
+}
+
+func renderTCPTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
+	compact := width < 100
+	nodeW, carW, ipW, barW := 24, 14, 32, 16
+	if compact {
+		nodeW, carW, ipW, barW = 16, 10, 20, 10
+	} else if width > 120 {
+		extra := min(width-120, 28)
+		ipW += extra / 2
+		nodeW += extra - extra/2
+	}
+	totalW := clampWidth(2+nodeW+2+carW+2+ipW+2+5+2+5+2+7+2+7+2+barW, 60, width)
+	maxRtt := maxObservedRTT(rs)
+
+	writeRule(b, c, totalW)
+	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s\n",
+		c.header(padRight("NODE", nodeW)),
+		c.header(padRight("CARRIER", carW)),
+		c.header(padRight("RESOLVED IP / GEO", ipW)),
+		c.header(padLeft("PORT", 5)),
+		c.header(padRight("STATE", 5)),
+		c.header(padLeft("DNS", 7)),
+		c.header(padLeft("CONN", 7)),
+		c.header(padRight("RTT", barW)),
+	)
+	writeRule(b, c, totalW)
+
+	for _, id := range rs.SortedNodeIDs() {
+		car := c.muted(padRight(truncateWidth(rs.CarrierLabel(id), carW), carW))
+		sm, ok := rs.Samples[id]
+		if !ok {
+			if rs.Done {
+				stateCol := c.wrap(ansiCoral, "TIME ")
+				if rs.Cancelled {
+					stateCol = c.wrap(ansiAmber, "STOP ")
+				}
+				fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s\n",
+					pendingIcon(rs, c),
+					formatNodeCell(rs, id, nodeW, c),
+					car,
+					c.muted(padRight("—", ipW)),
+					c.muted(padLeft("—", 5)),
+					stateCol,
+					renderPendingCell(rs, 16, c),
+				)
+				continue
+			}
+			fmt.Fprintf(b, "%s %s  %s  %s\n",
+				c.muted("·"),
+				formatNodeCell(rs, id, nodeW, c),
+				car,
+				renderScanBar(min(18, ipW), rs.Tick, c.on),
+			)
+			continue
+		}
+		if sm.TCP == nil || !sm.Succeeded || !sm.TCP.Connected {
+			portStr := "—"
+			if sm.TCP != nil && sm.TCP.Port > 0 {
+				portStr = fmt.Sprintf("%d", sm.TCP.Port)
+			}
+			fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s\n",
+				c.wrap(ansiCoral, "✖"),
+				formatNodeCell(rs, id, nodeW, c),
+				car,
+				c.muted(padRight(truncateWidth(formatIPWithMeta(rs, gping.SampleResolvedIP(sm), compact, ipW), ipW), ipW)),
+				padLeft(portStr, 5),
+				c.wrap(ansiCoral, "FAIL "),
+				c.wrap(ansiCoral, "× "+sampleErrorText(sm)),
+			)
+			continue
+		}
+		t := sm.TCP
+		ipCol := padRight(truncateWidth(formatIPWithMeta(rs, gping.DerefString(t.ResolvedIP), compact, ipW), ipW), ipW)
+		fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s  %s  %s\n",
+			c.wrap(ansiEmerald, "●"),
+			formatNodeCell(rs, id, nodeW, c),
+			car, ipCol,
+			padLeft(fmt.Sprintf("%d", t.Port), 5),
+			c.wrap(ansiEmerald, "OPEN "),
+			c.muted(padLeft(optMs(t.DNSMs), 7)),
+			c.bold(c.rtt(t.ConnectMs, padLeft(optMs(t.ConnectMs), 7))),
+			renderRTTBar(t.TotalMs, maxRtt, barW, c.on),
+		)
+	}
+	return totalW
+}
+
+func renderDNSTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
+	nodeW, carW, resW := 22, 13, 18
+	if width < 100 {
+		nodeW, carW, resW = 16, 10, 15
+	}
+	ansW := max(24, min(width, 136)-nodeW-carW-resW-29)
+	totalW := clampWidth(2+nodeW+2+carW+2+resW+2+8+2+7+2+ansW, 60, width)
+
+	writeRule(b, c, totalW)
+	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s\n",
+		c.header(padRight("NODE", nodeW)),
+		c.header(padRight("CARRIER", carW)),
+		c.header(padRight("RESOLVER", resW)),
+		c.header(padRight("RCODE", 8)),
+		c.header(padLeft("TIME", 7)),
+		c.header("ANSWERS"),
+	)
+	writeRule(b, c, totalW)
+
+	for _, id := range rs.SortedNodeIDs() {
+		car := c.muted(padRight(truncateWidth(rs.CarrierLabel(id), carW), carW))
+		sm, ok := rs.Samples[id]
+		if !ok {
+			fmt.Fprintf(b, "%s %s  %s  %s\n",
+				pendingIcon(rs, c),
+				formatNodeCell(rs, id, nodeW, c),
+				car,
+				renderPendingCell(rs, 16, c),
+			)
+			continue
+		}
+		if sm.DNS == nil || !sm.Succeeded {
+			fmt.Fprintf(b, "%s %s  %s  %s\n",
+				c.wrap(ansiCoral, "✖"),
+				formatNodeCell(rs, id, nodeW, c),
+				car,
+				c.wrap(ansiCoral, "× "+sampleErrorText(sm)),
+			)
+			continue
+		}
+		d := sm.DNS
+		resCol := padRight(truncateWidth(d.ResolverUsed+" ("+strings.ToUpper(d.Transport)+")", resW), resW)
+		rcStyle := ansiEmerald
+		icon := c.wrap(ansiEmerald, "●")
+		if d.Rcode != "NOERROR" {
+			rcStyle = ansiCoral
+			icon = c.wrap(ansiAmber, "▲")
+		}
+		qms := d.QueryMs
+		var ansParts []string
+		for _, a := range d.Answers {
+			val := a.Value
+			if _, err := netip.ParseAddr(strings.TrimSpace(val)); err == nil {
+				val = formatIPWithMeta(rs, val, true, 40)
+			}
+			ansParts = append(ansParts, fmt.Sprintf("%s %s (ttl=%d)", a.Type, val, a.TTL))
+		}
+		ansTxt := strings.Join(ansParts, ", ")
+		if ansTxt == "" {
+			ansTxt = "— (0 answers)"
+		}
+		fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s\n",
+			icon,
+			formatNodeCell(rs, id, nodeW, c),
+			car,
+			c.muted(resCol),
+			c.wrap(rcStyle, padRight(d.Rcode, 8)),
+			c.bold(c.rtt(&qms, padLeft(fmtMs(qms), 7))),
+			truncateWidth(ansTxt, ansW),
+		)
+	}
+	return totalW
+}
+
+func renderMTRTables(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
+	hostW := 42
+	if width < 100 {
+		hostW = 24
+	} else if width > 122 {
+		hostW = min(56, 42+(width-122)/2)
+	}
+	totalW := clampWidth(2+3+2+hostW+2+6+2+3+2+7+2+7+2+7+2+7+2+6, 60, width)
+	writeRule(b, c, totalW)
+
+	for idx, id := range rs.SortedNodeIDs() {
+		if idx > 0 {
+			b.WriteByte('\n')
+		}
+		sm, ok := rs.Samples[id]
+		header := fmt.Sprintf("%s %s  %s", c.wrap(ansiCyan, "▸"), c.bold(rs.NodeDisplayName(id)), c.muted(rs.CarrierLabel(id)))
+		if !ok {
+			fmt.Fprintf(b, "%s  %s\n", header, renderPendingCell(rs, 16, c))
+			continue
+		}
+		if sm.MTR == nil || (!sm.Succeeded && len(sm.MTR.Hops) == 0) {
+			fmt.Fprintf(b, "%s  %s\n", header, c.wrap(ansiCoral, "× "+sampleErrorText(sm)))
+			continue
+		}
+		stateTag := ""
+		if !sm.Terminal && !rs.Done {
+			stateTag = "  " + c.wrap(ansiCyan, "tracing…")
+		}
+		fmt.Fprintf(b, "%s  %s%s\n", header, c.muted("→ "+formatIPWithMeta(rs, gping.DerefString(sm.MTR.ResolvedIP), false, 64)), stateTag)
+		fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s  %s\n",
+			c.header(padLeft("HOP", 3)),
+			c.header(padRight("HOST / GEO", hostW)),
+			c.header(padLeft("LOSS", 6)),
+			c.header(padLeft("SNT", 3)),
+			c.header(padLeft("LAST", 7)),
+			c.header(padLeft("AVG", 7)),
+			c.header(padLeft("MIN", 7)),
+			c.header(padLeft("MAX", 7)),
+			c.header(padLeft("σ", 6)),
+		)
+		for _, h := range sm.MTR.Hops {
+			ip := gping.DerefString(h.IP)
+			host := c.muted("* * *")
+			if ip != "" {
+				rawHost := formatIPWithMeta(rs, ip, width < 115, hostW)
+				if hn := gping.DerefString(h.Hostname); hn != "" && hn != ip {
+					rawHost = hn + " [" + ip + "]"
+				}
+				host = padRight(truncateWidth(rawHost, hostW), hostW)
+			} else {
+				host = c.muted(padRight("* * *", hostW))
+			}
+			fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s  %s\n",
+				c.muted(padLeft(fmt.Sprintf("%d", h.Hop), 3)),
+				host,
+				colorLoss(c, h.PacketLossRate, padLeft(fmt.Sprintf("%.0f%%", h.PacketLossRate*100), 6)),
+				padLeft(fmt.Sprintf("%d", h.SentCount), 3),
+				c.rtt(h.LastMs, padLeft(optMs(h.LastMs), 7)),
+				c.bold(c.rtt(h.AvgMs, padLeft(optMs(h.AvgMs), 7))),
+				c.rtt(h.MinMs, padLeft(optMs(h.MinMs), 7)),
+				c.rtt(h.MaxMs, padLeft(optMs(h.MaxMs), 7)),
+				c.muted(padLeft(optMsShort(h.StddevMs), 6)),
+			)
+		}
+	}
+	return totalW
+}
+
+func renderSummaryFooter(b *strings.Builder, rs *gping.RunState, sum gping.Summary, c styler, ruleW int) {
+	writeRule(b, c, ruleW)
+	var sumParts []string
+	sumParts = append(sumParts, fmt.Sprintf("ok %d/%d", sum.Succeeded, sum.Dispatched))
+	if sum.Failed > 0 {
+		sumParts = append(sumParts, c.wrap(ansiCoral, fmt.Sprintf("fail %d", sum.Failed)))
+	}
+	if sum.TimedOut > 0 {
+		sumParts = append(sumParts, c.wrap(ansiCoral, fmt.Sprintf("timeout %d", sum.TimedOut)))
+	}
+	if sum.Cancelled > 0 {
+		sumParts = append(sumParts, c.wrap(ansiAmber, fmt.Sprintf("cancelled %d", sum.Cancelled)))
+	}
+	if sum.AvgMs != nil {
+		sumParts = append(sumParts,
+			"min "+c.rtt(sum.MinMs, fmtMs(*sum.MinMs)),
+			"p50 "+c.rtt(sum.P50Ms, fmtMs(*sum.P50Ms)),
+			"p75 "+c.rtt(sum.P75Ms, fmtMs(*sum.P75Ms)),
+			"p95 "+c.rtt(sum.P95Ms, fmtMs(*sum.P95Ms)),
+			"max "+c.rtt(sum.MaxMs, fmtMs(*sum.MaxMs)),
+			"avg "+c.bold(c.rtt(sum.AvgMs, fmtMs(*sum.AvgMs))),
+		)
+	}
+	fmt.Fprintf(b, "%s  %s\n", c.header("summary"), strings.Join(sumParts, c.muted(" · ")))
+
+	if sum.AvgMs != nil && sum.FastestNode != "" && sum.SlowestNode != "" && sum.FastestNode != sum.SlowestNode {
+		fmt.Fprintf(b, "%s  fastest %s (%s) %s slowest %s (%s)\n",
+			c.header("range  "),
+			sum.FastestNode, c.rtt(sum.MinMs, fmtMs(*sum.MinMs)),
+			c.muted("·"),
+			sum.SlowestNode, c.rtt(sum.MaxMs, fmtMs(*sum.MaxMs)),
+		)
+	}
+	if len(sum.IPCounts) > 0 {
+		type ipEntry struct {
+			ip    string
+			count int
+		}
+		list := make([]ipEntry, 0, len(sum.IPCounts))
+		for ip, cnt := range sum.IPCounts {
+			list = append(list, ipEntry{ip: ip, count: cnt})
+		}
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].count != list[j].count {
+				return list[i].count > list[j].count
+			}
+			return list[i].ip < list[j].ip
+		})
+		var parts []string
+		for i, e := range list {
+			if i >= 4 {
+				parts = append(parts, fmt.Sprintf("+%d more", len(list)-i))
+				break
+			}
+			parts = append(parts, fmt.Sprintf("%s ×%d", formatIPWithMeta(rs, e.ip, false, 64), e.count))
+		}
+		fmt.Fprintf(b, "%s  %s\n", c.header("targets"), strings.Join(parts, c.muted("  |  ")))
+	}
+	if webURL := rs.WebURL(); webURL != "" {
+		fmt.Fprintf(b, "%s  %s\n", c.header("web    "), c.link(webURL))
+		if rs.Done {
+			fmt.Fprintf(b, "\n%s %s %s\n",
+				c.muted(gping.InviteText),
+				c.muted("·"),
+				c.wrap(ansiCyan, gping.InviteURL),
+			)
+		}
+	}
+}
+
+// RenderStreamFooter formats the closing summary, canonical ping.je link, and invite line for --mode stream.
+func RenderStreamFooter(rs *gping.RunState, color bool) string {
+	c := styler{on: color}
+	sum := rs.ComputeSummary()
+	var b strings.Builder
+	var parts []string
+	parts = append(parts, fmt.Sprintf("%d/%d ok", sum.Succeeded, sum.Dispatched))
+	if sum.Failed > 0 {
+		parts = append(parts, c.wrap(ansiCoral, fmt.Sprintf("%d fail", sum.Failed)))
+	}
+	if sum.TimedOut > 0 {
+		parts = append(parts, c.wrap(ansiCoral, fmt.Sprintf("%d timeout", sum.TimedOut)))
+	}
+	if sum.Cancelled > 0 {
+		parts = append(parts, c.wrap(ansiAmber, fmt.Sprintf("%d cancelled", sum.Cancelled)))
+	}
+	if sum.AvgMs != nil {
+		parts = append(parts, fmt.Sprintf("min=%s p50=%s p95=%s max=%s avg=%s",
+			fmtMs(*sum.MinMs), fmtMs(*sum.P50Ms), fmtMs(*sum.P95Ms), fmtMs(*sum.MaxMs), fmtMs(*sum.AvgMs)))
+	}
+	fmt.Fprintf(&b, "--- %s: %s ---\n", rs.Target, strings.Join(parts, " · "))
+	if webURL := rs.WebURL(); webURL != "" {
+		fmt.Fprintf(&b, "web: %s\n", c.link(webURL))
+		fmt.Fprintf(&b, "%s · %s\n", c.muted(gping.InviteText), gping.InviteURL)
+	}
+	return b.String()
+}
+
+// FormatStreamLine formats a single append-only log/stream line with zero cursor rewind codes.
+func FormatStreamLine(rs *gping.RunState, sm gping.NodeSample, color bool) string {
+	c := styler{on: color}
+	ts := sm.EmittedAt.Local().Format("15:04:05.000")
+	name := padRight(truncateWidth(rs.NodeDisplayName(sm.NodeID), 22), 22)
+	ipStr := formatIPWithMeta(rs, gping.SampleResolvedIP(sm), true, 40)
+	if rs.NodeEffectiveFailed(sm) {
+		txt := "ERR " + sampleErrorText(sm)
+		if sm.Ping != nil && gping.DerefString(sm.ErrorCode) == "" && gping.DerefString(sm.ErrorMessage) == "" {
+			txt = fmt.Sprintf("FAIL loss=%.0f%% (%d/%d)", sm.Ping.PacketLossRate*100, sm.Ping.ReceivedCount, sm.Ping.SentCount)
+		}
+		return fmt.Sprintf("%s  %s  %s  %s",
+			c.muted(ts), name, c.muted(ipStr), c.wrap(ansiCoral, txt))
+	}
+	switch {
+	case sm.Ping != nil:
+		p := sm.Ping
+		tag := ""
+		if !sm.Terminal {
+			tag = fmt.Sprintf("  [%d/%d]", p.SentCount, rs.ExpectedPingCount())
+		}
+		return fmt.Sprintf("%s  %s  %s  avg=%s  min=%s  max=%s  loss=%.0f%%%s",
+			c.muted(ts), name, ipStr,
+			c.rtt(p.AvgMs, optMs(p.AvgMs)), optMs(p.MinMs), optMs(p.MaxMs), p.PacketLossRate*100, c.muted(tag))
+	case sm.ContinuousPing != nil:
+		cp := sm.ContinuousPing
+		if cp.Lost {
+			return fmt.Sprintf("%s  %s  seq=%d  %s  %s",
+				c.muted(ts), name, sm.Sequence, ipStr, c.wrap(ansiCoral, "timeout"))
+		}
+		return fmt.Sprintf("%s  %s  seq=%d  %s  rtt=%s",
+			c.muted(ts), name, sm.Sequence, ipStr, c.rtt(cp.RttMs, optMs(cp.RttMs)))
+	case sm.TCP != nil:
+		t := sm.TCP
+		return fmt.Sprintf("%s  %s  %s:%d  %s  connect=%s  total=%s",
+			c.muted(ts), name, ipStr, t.Port, c.wrap(ansiEmerald, "OPEN"),
+			c.rtt(t.ConnectMs, optMs(t.ConnectMs)), optMs(t.TotalMs))
+	case sm.HTTP != nil:
+		h := sm.HTTP
+		return fmt.Sprintf("%s  %s  %s %s  %s  ttfb=%s  total=%s  %s",
+			c.muted(ts), name, colorHTTPStatus(c, h.StatusCode), shortProto(h.Protocol),
+			ipStr, c.rtt(h.TtfbMs, optMs(h.TtfbMs)), c.rtt(h.TotalMs, optMs(h.TotalMs)),
+			formatBodySize(h.BodyBytes, h.ContentLength))
+	case sm.DNS != nil:
+		d := sm.DNS
+		var vals []string
+		for _, a := range d.Answers {
+			vals = append(vals, a.Type+":"+a.Value)
+		}
+		qms := d.QueryMs
+		return fmt.Sprintf("%s  %s  %s  %s  %s  [%s]",
+			c.muted(ts), name, d.ResolverUsed, d.Rcode, c.rtt(&qms, fmtMs(qms)), strings.Join(vals, ", "))
+	case sm.MTR != nil:
+		hops := len(sm.MTR.Hops)
+		rtt, ok := rs.PrimaryLatency(sm.NodeID, sm)
+		var rp *float64
+		if ok {
+			rp = &rtt
+		}
+		return fmt.Sprintf("%s  %s  %s  hops=%d  last_avg=%s",
+			c.muted(ts), name, ipStr, hops, c.rtt(rp, optMs(rp)))
+	default:
+		return fmt.Sprintf("%s  %s  ok", c.muted(ts), name)
+	}
+}
+
+// RenderMarkdown formats the run results as a GitHub-flavored Markdown table.
+func RenderMarkdown(rs *gping.RunState) string {
+	var b strings.Builder
+	sum := rs.ComputeSummary()
+	fmt.Fprintf(&b, "### `ping.je` %s `%s`\n\n", rs.ProbeType, rs.Target)
+	switch rs.ProbeType {
+	case gping.ProbeHTTP:
+		b.WriteString("| Node | Carrier | Code | Proto | Resolved IP | TTFB | Total | Body |\n")
+		b.WriteString("| :--- | :--- | ---: | :--- | :--- | ---: | ---: | ---: |\n")
+		for _, id := range rs.SortedNodeIDs() {
+			sm, ok := rs.Samples[id]
+			if !ok {
+				fmt.Fprintf(&b, "| %s | %s | — | — | — | — | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdPendingLabel(rs))
+				continue
+			}
+			if sm.HTTP == nil || !sm.Succeeded {
+				fmt.Fprintf(&b, "| %s | %s | ERR | — | — | — | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(sampleErrorText(sm)))
+				continue
+			}
+			h := sm.HTTP
+			fmt.Fprintf(&b, "| %s | %s | %d | %s | %s | %s | %s | %s |\n",
+				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), h.StatusCode, shortProto(h.Protocol),
+				mdEsc(formatIPWithMeta(rs, gping.DerefString(h.ResolvedIP), true, 48)), optMs(h.TtfbMs), optMs(h.TotalMs),
+				formatBodySize(h.BodyBytes, h.ContentLength))
+		}
+	case gping.ProbeDNS:
+		b.WriteString("| Node | Carrier | Resolver | Rcode | Time | Answers |\n")
+		b.WriteString("| :--- | :--- | :--- | :--- | ---: | :--- |\n")
+		for _, id := range rs.SortedNodeIDs() {
+			sm, ok := rs.Samples[id]
+			if !ok {
+				fmt.Fprintf(&b, "| %s | %s | — | — | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdPendingLabel(rs))
+				continue
+			}
+			if sm.DNS == nil || !sm.Succeeded {
+				fmt.Fprintf(&b, "| %s | %s | — | ERR | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(sampleErrorText(sm)))
+				continue
+			}
+			d := sm.DNS
+			var vals []string
+			for _, a := range d.Answers {
+				vals = append(vals, fmt.Sprintf("`%s %s`", a.Type, a.Value))
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s (%s) | %s | %s | %s |\n",
+				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), d.ResolverUsed, strings.ToUpper(d.Transport),
+				d.Rcode, fmtMs(d.QueryMs), strings.Join(vals, ", "))
+		}
+	case gping.ProbeTCP:
+		b.WriteString("| Node | Carrier | Resolved IP | Port | State | Connect | Total |\n")
+		b.WriteString("| :--- | :--- | :--- | ---: | :--- | ---: | ---: |\n")
+		for _, id := range rs.SortedNodeIDs() {
+			sm, ok := rs.Samples[id]
+			if !ok {
+				fmt.Fprintf(&b, "| %s | %s | — | — | %s | — | — |\n",
+					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), strings.ToUpper(mdPendingLabel(rs)))
+				continue
+			}
+			if sm.TCP == nil || !sm.Succeeded || !sm.TCP.Connected {
+				fmt.Fprintf(&b, "| %s | %s | %s | — | FAIL | — | %s |\n",
+					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(gping.SampleResolvedIP(sm)), mdEsc(sampleErrorText(sm)))
+				continue
+			}
+			t := sm.TCP
+			fmt.Fprintf(&b, "| %s | %s | %s | %d | OPEN | %s | %s |\n",
+				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(formatIPWithMeta(rs, gping.DerefString(t.ResolvedIP), true, 48)),
+				t.Port, optMs(t.ConnectMs), optMs(t.TotalMs))
+		}
+	default:
+		b.WriteString("| Node | Carrier | Resolved IP | Loss | Min | Avg | Max |\n")
+		b.WriteString("| :--- | :--- | :--- | ---: | ---: | ---: | ---: |\n")
+		for _, id := range rs.SortedNodeIDs() {
+			sm, ok := rs.Samples[id]
+			if !ok {
+				loss := "—"
+				if rs.Done && !rs.Cancelled {
+					loss = "100%"
+				}
+				fmt.Fprintf(&b, "| %s | %s | — | %s | — | — | %s |\n",
+					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), loss, mdPendingLabel(rs))
+				continue
+			}
+			if sm.Ping != nil {
+				p := sm.Ping
+				fmt.Fprintf(&b, "| %s | %s | %s | %.0f%% | %s | %s | %s |\n",
+					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(formatIPWithMeta(rs, gping.DerefString(p.ResolvedIP), true, 48)),
+					p.PacketLossRate*100, optMs(p.MinMs), optMs(p.AvgMs), optMs(p.MaxMs))
+				continue
+			}
+			rtt, has := rs.PrimaryLatency(id, sm)
+			var rp *float64
+			if has {
+				rp = &rtt
+			}
+			loss, _ := rs.LossRate(id, sm)
+			fmt.Fprintf(&b, "| %s | %s | %s | %.0f%% | — | %s | — |\n",
+				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(formatIPWithMeta(rs, gping.SampleResolvedIP(sm), true, 48)),
+				loss*100, optMs(rp))
+		}
+	}
+	var sumBits []string
+	sumBits = append(sumBits, fmt.Sprintf("%d/%d ok", sum.Succeeded, sum.Dispatched))
+	if sum.Failed > 0 {
+		sumBits = append(sumBits, fmt.Sprintf("%d fail", sum.Failed))
+	}
+	if sum.TimedOut > 0 {
+		sumBits = append(sumBits, fmt.Sprintf("%d timeout", sum.TimedOut))
+	}
+	if sum.Cancelled > 0 {
+		sumBits = append(sumBits, fmt.Sprintf("%d cancelled", sum.Cancelled))
+	}
+	if sum.AvgMs != nil {
+		sumBits = append(sumBits,
+			fmt.Sprintf("min `%s`", fmtMs(*sum.MinMs)),
+			fmt.Sprintf("P50 `%s`", fmtMs(*sum.P50Ms)),
+			fmt.Sprintf("P75 `%s`", fmtMs(*sum.P75Ms)),
+			fmt.Sprintf("P95 `%s`", fmtMs(*sum.P95Ms)),
+			fmt.Sprintf("max `%s`", fmtMs(*sum.MaxMs)),
+			fmt.Sprintf("avg `%s`", fmtMs(*sum.AvgMs)),
+		)
+	}
+	fmt.Fprintf(&b, "\n> **Summary**: %s\n", strings.Join(sumBits, " · "))
+	if webURL := rs.WebURL(); webURL != "" {
+		fmt.Fprintf(&b, "\nLive view: %s — *%s ([join here](%s))*\n", webURL, gping.InviteText, gping.InviteURL)
+	}
+	return b.String()
+}
+
+// RenderNodesTable formats the node directory output for `gping nodes`.
+func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerMode, color bool) string {
+	c := styler{on: color}
+	var b strings.Builder
+	const totalW = 109
+	writeRule(&b, c, totalW)
+	fmt.Fprintf(&b, "%s  %s  %s  %s  %s  %s  %s\n",
+		c.header(padRight("ID", 26)),
+		c.header(padRight("NAME", 24)),
+		c.header(padRight("LOC", 10)),
+		c.header(padRight("CARRIER / ISP", 18)),
+		c.header(padRight("STACK", 7)),
+		c.header(padRight("SCOPE", 10)),
+		c.header("STATE"),
+	)
+	writeRule(&b, c, totalW)
+	for _, n := range nodes {
+		loc := gping.DerefString(n.Location.CountryCode)
+		if rc := gping.DerefString(n.Location.RegionCode); rc != "" {
+			loc = rc
+		}
+		car := ""
+		if len(n.Network.Carriers) > 0 {
+			cb := n.Network.Carriers[0]
+			if cb.ShortName != "" {
+				car = cb.ShortName
+			} else if cb.DisplayName != "" {
+				car = cb.DisplayName
+			} else {
+				car = cb.Code
+			}
+		}
+		if car == "" {
+			car = gping.DerefString(n.Network.PrimaryCarrierCode)
+		}
+		if car == "" {
+			car = gping.DerefString(n.Network.ISPName)
+		}
+		if car == "" {
+			car = "—"
+		}
+		stack := ""
+		if n.Network.SupportsIPv4 {
+			stack += "v4"
+		}
+		if n.Network.SupportsIPv6 {
+			if stack != "" {
+				stack += "/"
+			}
+			stack += "v6"
+		}
+		state := c.muted("○ offline")
+		if n.Online && n.Schedulable {
+			state = c.wrap(ansiEmerald, "● online")
+		} else if n.Online {
+			state = c.wrap(ansiAmber, "▲ draining")
+		}
+		fmt.Fprintf(&b, "%s  %s  %s  %s  %s  %s  %s\n",
+			c.muted(n.ID),
+			padRight(truncateWidth(n.Name, 24), 24),
+			padRight(truncateWidth(loc, 10), 10),
+			c.muted(padRight(truncateWidth(car, 18), 18)),
+			padRight(stack, 7),
+			c.muted(padRight(n.Scope, 10)),
+			state,
+		)
+	}
+	writeRule(&b, c, totalW)
+	fmt.Fprintf(&b, "%s\n", c.muted(fmt.Sprintf("%d node(s) · endpoint %s (%s)", len(nodes), baseURL, mode)))
+	return b.String()
+}
+
+// --- Visual building blocks (zero spinners, zero stipple blocks!) ---
+
+func pendingIcon(rs *gping.RunState, c styler) string {
+	if !rs.Done {
+		return c.muted("·")
+	}
+	if rs.Cancelled {
+		return c.wrap(ansiAmber, "○")
+	}
+	return c.wrap(ansiCoral, "✖")
+}
+
+func renderPendingCell(rs *gping.RunState, width int, c styler) string {
+	if !rs.Done {
+		return renderScanBar(width, rs.Tick, c.on)
+	}
+	if rs.Cancelled {
+		return c.wrap(ansiAmber, "cancelled")
+	}
+	return c.wrap(ansiCoral, "× timeout")
+}
+
+func mdPendingLabel(rs *gping.RunState) string {
+	if !rs.Done {
+		return "pending"
+	}
+	if rs.Cancelled {
+		return "cancelled"
+	}
+	return "timeout"
+}
+
+func formatNodeCell(rs *gping.RunState, id string, nodeW int, c styler) string {
+	cc, name := rs.NodeCountryAndName(id)
+	if cc == "" || nodeW <= 5 {
+		return padRight(truncateWidth(rs.NodeDisplayName(id), nodeW), nodeW)
+	}
+	ccTxt := padRight(truncateWidth(cc, 2), 2)
+	nameW := nodeW - 3
+	nameTxt := padRight(truncateWidth(name, nameW), nameW)
+	return c.wrap(ansiBlue, ccTxt) + " " + nameTxt
+}
+
+func formatIPWithMeta(rs *gping.RunState, ip string, compact bool, maxColW int) string {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return "—"
+	}
+	meta, ok := rs.IPMeta[ip]
+	if !ok {
+		return ip
+	}
+	var parts []string
+	if cc := gping.DerefString(meta.CountryCode); cc != "" {
+		if !compact {
+			if city := gping.DerefString(meta.City); city != "" {
+				parts = append(parts, cc+"·"+city)
+			} else {
+				parts = append(parts, cc)
+			}
+		} else {
+			parts = append(parts, cc)
+		}
+	}
+	if org := gping.DerefString(meta.Org); org != "" {
+		orgCap := 18
+		if maxColW >= 48 {
+			orgCap = 24
+		}
+		parts = append(parts, truncateWidth(org, orgCap))
+	}
+	if meta.ASN != nil && *meta.ASN > 0 && (!compact || maxColW >= 32) {
+		parts = append(parts, fmt.Sprintf("AS%d", *meta.ASN))
+	}
+	if len(parts) == 0 {
+		return ip
+	}
+	return ip + " (" + strings.Join(parts, " · ") + ")"
+}
+
+// renderScanBar draws a sleek background-neutral horizontal hairline scan bar (─ with ━ highlight).
+func renderScanBar(width, tick int, color bool) string {
+	if width < 6 {
+		width = 6
+	}
+	const beam = 3
+	period := (width - beam) * 2
+	if period <= 0 {
+		period = 2
+	}
+	pos := tick % period
+	if pos >= width-beam {
+		pos = period - pos
+	}
+	var b strings.Builder
+	for i := 0; i < width; i++ {
+		if i >= pos && i < pos+beam {
+			if color {
+				b.WriteString(ansiCyan + "━" + ansiReset)
+			} else {
+				b.WriteRune('=')
+			}
+		} else {
+			if color {
+				b.WriteString(ansiTrack + "─" + ansiReset)
+			} else {
+				b.WriteRune('-')
+			}
+		}
+	}
+	return b.String()
+}
+
+// renderSegmentedBar draws a static finalized hairline progress bar split into ok (emerald),
+// failed/timeout (coral), and remaining/cancelled (muted ─). Never animates, never uses ░.
+func renderSegmentedBar(okCount, failCount, cancelCount, total, width int, color bool) string {
+	if width < 4 {
+		width = 4
+	}
+	if total <= 0 {
+		if color {
+			return ansiTrack + strings.Repeat("─", width) + ansiReset
+		}
+		return strings.Repeat("-", width)
+	}
+	okCells := int(math.Round(float64(okCount) / float64(total) * float64(width)))
+	failCells := int(math.Round(float64(failCount) / float64(total) * float64(width)))
+	if okCount > 0 && okCells == 0 {
+		okCells = 1
+	}
+	if failCount > 0 && failCells == 0 {
+		failCells = 1
+	}
+	for okCells+failCells > width {
+		if okCells >= failCells && okCells > 1 {
+			okCells--
+		} else if failCells > 1 {
+			failCells--
+		} else {
+			break
+		}
+	}
+	// If no nodes were cancelled and every node is accounted for, fill the full track.
+	if cancelCount == 0 && okCount+failCount >= total && okCells+failCells < width {
+		if okCount >= failCount {
+			okCells = width - failCells
+		} else {
+			failCells = width - okCells
+		}
+	}
+	remCells := max(0, width-okCells-failCells)
+
+	var b strings.Builder
+	if okCells > 0 {
+		chunk := strings.Repeat("━", okCells)
+		if !color {
+			chunk = strings.Repeat("#", okCells)
+		} else {
+			chunk = ansiEmerald + chunk + ansiReset
+		}
+		b.WriteString(chunk)
+	}
+	if failCells > 0 {
+		chunk := strings.Repeat("━", failCells)
+		if !color {
+			chunk = strings.Repeat("x", failCells)
+		} else {
+			chunk = ansiCoral + chunk + ansiReset
+		}
+		b.WriteString(chunk)
+	}
+	if remCells > 0 {
+		chunk := strings.Repeat("─", remCells)
+		if !color {
+			chunk = strings.Repeat("-", remCells)
+		} else {
+			chunk = ansiTrack + chunk + ansiReset
+		}
+		b.WriteString(chunk)
+	}
+	return b.String()
+}
+
+// renderProgressBar draws a sleek hairline progress bar with smooth fractional fill while live
+// and an accurate static emerald/coral split once done.
+func renderProgressBar(rs *gping.RunState, sum gping.Summary, width int, color bool) string {
+	if sum.Dispatched <= 0 {
+		if rs.Done {
+			return renderSegmentedBar(0, 0, 0, 0, width, color)
+		}
+		return renderScanBar(width, rs.Tick, color)
+	}
+	if rs.Done || sum.Terminal >= sum.Dispatched {
+		return renderSegmentedBar(sum.Succeeded, sum.TotalFailed(), sum.Cancelled, sum.Dispatched, width, color)
+	}
+
+	// Live state: count terminal ok + terminal fail, plus smooth in-flight progress in cyan.
+	var termOK, termFail int
+	for _, id := range rs.Order {
+		sm, ok := rs.Samples[id]
+		if !ok || !sm.Terminal {
+			continue
+		}
+		if rs.NodeEffectiveFailed(sm) {
+			termFail++
+		} else {
+			termOK++
+		}
+	}
+
+	okCells := int(math.Floor(float64(termOK) / float64(sum.Dispatched) * float64(width)))
+	failCells := int(math.Floor(float64(termFail) / float64(sum.Dispatched) * float64(width)))
+	if termOK > 0 && okCells == 0 {
+		okCells = 1
+	}
+	if termFail > 0 && failCells == 0 {
+		failCells = 1
+	}
+
+	totalHalfUnits := int(math.Round(rs.ProgressRatio() * float64(width*2)))
+	doneHalfUnits := (okCells + failCells) * 2
+	if totalHalfUnits < doneHalfUnits {
+		totalHalfUnits = doneHalfUnits
+	}
+	if totalHalfUnits > width*2 {
+		totalHalfUnits = width * 2
+	}
+	activeHalf := totalHalfUnits - doneHalfUnits
+	activeFull := activeHalf / 2
+	hasHalfTip := activeHalf%2 == 1
+
+	filledEnd := okCells + failCells + activeFull
+	if hasHalfTip && filledEnd < width {
+		filledEnd++
+	}
+	remain := width - filledEnd
+	hl := -1
+	if remain >= 2 {
+		period := (remain - 1) * 2
+		pos := rs.Tick % period
+		if pos >= remain {
+			pos = period - pos
+		}
+		hl = filledEnd + pos
+	} else if remain == 1 {
+		hl = filledEnd
+	}
+
+	var b strings.Builder
+	for i := 0; i < width; i++ {
+		switch {
+		case i < okCells:
+			if color {
+				b.WriteString(ansiEmerald + "━" + ansiReset)
+			} else {
+				b.WriteRune('#')
+			}
+		case i < okCells+failCells:
+			if color {
+				b.WriteString(ansiCoral + "━" + ansiReset)
+			} else {
+				b.WriteRune('x')
+			}
+		case i < okCells+failCells+activeFull:
+			if color {
+				b.WriteString(ansiCyan + "━" + ansiReset)
+			} else {
+				b.WriteRune('=')
+			}
+		case hasHalfTip && i == okCells+failCells+activeFull:
+			if color {
+				b.WriteString(ansiCyan + "╸" + ansiReset)
+			} else {
+				b.WriteRune('-')
+			}
+		case i == hl:
+			if color {
+				b.WriteString(ansiBlue + "━" + ansiReset)
+			} else {
+				b.WriteRune('>')
+			}
+		default:
+			if color {
+				b.WriteString(ansiTrack + "─" + ansiReset)
+			} else {
+				b.WriteRune('-')
+			}
+		}
+	}
+	return b.String()
+}
+
+// renderRTTBar draws a vertically centered heavy-line horizontal latency bar (━ / ╸)
+// so adjacent rows retain crisp vertical separation instead of fusing into solid blocks.
+func renderRTTBar(val *float64, maxVal float64, width int, color bool) string {
+	if val == nil || maxVal <= 0 || width <= 0 {
+		return ""
+	}
+	ratio := *val / maxVal
+	if ratio > 1 {
+		ratio = 1
+	}
+	if ratio < 0 {
+		ratio = 0
+	}
+	halfUnits := max(1, int(math.Round(ratio*float64(width*2))))
+	full := halfUnits / 2
+	hasHalf := halfUnits%2 == 1
+
+	var s strings.Builder
+	for i := 0; i < full; i++ {
+		if color {
+			s.WriteRune('━')
+		} else {
+			s.WriteRune('=')
+		}
+	}
+	if hasHalf && full < width {
+		if color {
+			s.WriteRune('╸')
+		} else {
+			s.WriteRune('-')
+		}
+	}
+	bar := s.String()
+	if color {
+		return rttColor(*val) + bar + ansiReset
+	}
+	return bar
+}
+
+func renderHTTPWaterfall(h *gping.HTTPSample, maxTotal float64, width int, color bool) string {
+	if h == nil || h.TotalMs == nil || *h.TotalMs <= 0 || width < 4 {
+		return ""
+	}
+	if maxTotal < *h.TotalMs {
+		maxTotal = *h.TotalMs
+	}
+	segs := []struct {
+		v   *float64
+		col string
+	}{
+		{h.DNSMs, ansiBlue},
+		{h.TCPMs, ansiCyan},
+		{h.TLSMs, ansiViolet},
+		{h.TtfbMs, ansiEmerald},
+		{h.TransferMs, ansiAmber},
+	}
+	totalCells := max(1, int(math.Round((*h.TotalMs/maxTotal)*float64(width))))
+	var sumSeg float64
+	for _, sg := range segs {
+		if sg.v != nil && *sg.v > 0 {
+			sumSeg += *sg.v
+		}
+	}
+	if sumSeg <= 0 {
+		return renderRTTBar(h.TotalMs, maxTotal, width, color)
+	}
+	var b strings.Builder
+	used := 0
+	for _, sg := range segs {
+		if sg.v == nil || *sg.v <= 0 || used >= totalCells {
+			continue
+		}
+		n := int(math.Round((*sg.v / sumSeg) * float64(totalCells)))
+		if n == 0 && used < totalCells {
+			n = 1
+		}
+		if used+n > totalCells {
+			n = totalCells - used
+		}
+		if color {
+			b.WriteString(sg.col + strings.Repeat("━", n) + ansiReset)
+		} else {
+			b.WriteString(strings.Repeat("=", n))
+		}
+		used += n
+	}
+	return b.String()
+}
+
+func renderSparkline(hist []gping.ContinuousPingPoint, width int, c styler) string {
+	if len(hist) == 0 || width <= 0 {
+		return ""
+	}
+	if len(hist) > width {
+		hist = hist[len(hist)-width:]
+	}
+	minV, maxV := math.MaxFloat64, 0.0
+	for _, p := range hist {
+		if !p.Lost && p.RttMs != nil {
+			if *p.RttMs < minV {
+				minV = *p.RttMs
+			}
+			if *p.RttMs > maxV {
+				maxV = *p.RttMs
+			}
+		}
+	}
+	span := maxV - minV
+	var b strings.Builder
+	for _, p := range hist {
+		if p.Lost || p.RttMs == nil {
+			b.WriteString(c.wrap(ansiCoral, "×"))
+			continue
+		}
+		idx := 3
+		if span > 0.01 {
+			idx = int(math.Round(((*p.RttMs - minV) / span) * float64(len(sparkBlocks)-1)))
+		}
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(sparkBlocks) {
+			idx = len(sparkBlocks) - 1
+		}
+		b.WriteString(c.wrap(rttColor(*p.RttMs), string(sparkBlocks[idx])))
+	}
+	return b.String()
+}
+
+type styler struct{ on bool }
+
+func (s styler) wrap(code, text string) string {
+	if !s.on || text == "" {
+		return text
+	}
+	return code + text + ansiReset
+}
+func (s styler) bold(text string) string   { return s.wrap(ansiBold, text) }
+func (s styler) header(text string) string { return s.wrap(ansiHeader, text) }
+func (s styler) muted(text string) string  { return s.wrap(ansiMuted, text) }
+func (s styler) track(text string) string  { return s.wrap(ansiTrack, text) }
+func (s styler) link(text string) string   { return s.wrap(ansiCyan+ansiUnderline, text) }
+func (s styler) rtt(v *float64, text string) string {
+	if !s.on || v == nil {
+		return text
+	}
+	return rttColor(*v) + text + ansiReset
+}
+
+func rttColor(ms float64) string {
+	switch {
+	case ms < 30:
+		return ansiEmerald
+	case ms < 80:
+		return ansiLime
+	case ms < 150:
+		return ansiAmber
+	case ms < 250:
+		return ansiOrange
+	default:
+		return ansiCoral
+	}
+}
+
+func colorLoss(c styler, loss float64, text string) string {
+	switch {
+	case loss <= 0:
+		return c.wrap(ansiEmerald, text)
+	case loss < 0.25:
+		return c.wrap(ansiAmber, text)
+	default:
+		return c.wrap(ansiCoral, text)
+	}
+}
+
+func colorHTTPStatus(c styler, code int32) string {
+	txt := fmt.Sprintf("%4d", code)
+	switch {
+	case code >= 200 && code < 300:
+		return c.wrap(ansiEmerald, txt)
+	case code >= 300 && code < 400:
+		return c.wrap(ansiCyan, txt)
+	case code >= 400 && code < 500:
+		return c.wrap(ansiAmber, txt)
+	default:
+		return c.wrap(ansiCoral, txt)
+	}
+}
+
+func maxObservedRTT(rs *gping.RunState) float64 {
+	m := 10.0
+	for id, sm := range rs.Samples {
+		if rs.NodeEffectiveFailed(sm) {
+			continue
+		}
+		if v, ok := rs.PrimaryLatency(id, sm); ok && v > m {
+			m = v
+		}
+	}
+	return m
+}
+
+func formatElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%.2fs", d.Seconds())
+	}
+	return d.Round(100 * time.Millisecond).String()
+}
+
+func fmtMs(ms float64) string {
+	switch {
+	case ms < 10:
+		return fmt.Sprintf("%.2fms", ms)
+	case ms < 100:
+		return fmt.Sprintf("%.1fms", ms)
+	default:
+		return fmt.Sprintf("%.0fms", ms)
+	}
+}
+
+func optMs(p *float64) string {
+	if p == nil {
+		return "—"
+	}
+	return fmtMs(*p)
+}
+
+func optMsShort(p *float64) string {
+	if p == nil {
+		return "—"
+	}
+	if *p < 10 {
+		return fmt.Sprintf("%.1fms", *p)
+	}
+	return fmt.Sprintf("%.0fms", *p)
+}
+
+func shortProto(p string) string {
+	up := strings.ToUpper(strings.TrimSpace(p))
+	switch {
+	case strings.HasPrefix(up, "HTTP/3"):
+		return "H3"
+	case strings.HasPrefix(up, "HTTP/2"):
+		return "H2"
+	case strings.HasPrefix(up, "HTTP/1.1"):
+		return "H1.1"
+	case strings.HasPrefix(up, "HTTP/1"):
+		return "H1"
+	default:
+		return truncateWidth(p, 5)
+	}
+}
+
+func formatBodySize(bodyBytes int64, contentLength *int64) string {
+	if contentLength != nil && *contentLength >= 0 {
+		if *contentLength == bodyBytes {
+			return humanBytes(bodyBytes)
+		}
+		return fmt.Sprintf("%s/%s", humanBytes(bodyBytes), humanBytes(*contentLength))
+	}
+	return humanBytes(bodyBytes)
+}
+
+func humanBytes(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1fMB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1fKB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%dB", n)
+	}
+}
+
+func sampleErrorText(sm gping.NodeSample) string {
+	code := gping.DerefString(sm.ErrorCode)
+	msg := gping.DerefString(sm.ErrorMessage)
+	if code != "" && msg != "" {
+		return code + ": " + truncateWidth(msg, 36)
+	}
+	if msg != "" {
+		return truncateWidth(msg, 42)
+	}
+	if code != "" {
+		return code
+	}
+	return "failed"
+}
+
+func probeBadge(pt string) string {
+	switch pt {
+	case gping.ProbeContinuousPing:
+		return "PING ∞"
+	default:
+		return strings.ToUpper(pt)
+	}
+}
+
+func mdEsc(s string) string {
+	return strings.ReplaceAll(strings.TrimSpace(s), "|", "\\|")
+}
+
+func truncateWidth(s string, maxW int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	if runewidth.StringWidth(s) <= maxW {
+		return s
+	}
+	if maxW == 1 {
+		return "…"
+	}
+	return runewidth.Truncate(s, maxW, "…")
+}
+
+func padRight(s string, w int) string {
+	sw := runewidth.StringWidth(s)
+	if sw >= w {
+		return s
+	}
+	return s + strings.Repeat(" ", w-sw)
+}
+
+func padLeft(s string, w int) string {
+	sw := runewidth.StringWidth(s)
+	if sw >= w {
+		return s
+	}
+	return strings.Repeat(" ", w-sw) + s
+}
+
+// StripANSI removes ANSI CSI escape sequences for width calculations and plain-text tests.
+func StripANSI(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inEsc := false
+	for i := 0; i < len(s); i++ {
+		if inEsc {
+			if (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') {
+				inEsc = false
+			}
+			continue
+		}
+		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
+			inEsc = true
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func countPhysicalLines(lines []string, width int) int {
+	if width <= 0 {
+		return len(lines)
+	}
+	total := 0
+	for _, ln := range lines {
+		w := runewidth.StringWidth(StripANSI(ln))
+		if w == 0 {
+			total++
+		} else {
+			total += (w + width - 1) / width
+		}
+	}
+	return total
+}

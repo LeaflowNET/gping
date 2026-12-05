@@ -1,4 +1,6 @@
-package gping
+// Package cli implements the multi-call gping command-line interface
+// (gping, ghttp, gmtr, gtcp, gdns) on top of the public gping and gping/auth SDKs.
+package cli
 
 import (
 	"context"
@@ -15,6 +17,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/LeaflowNET/gping"
+	"github.com/LeaflowNET/gping/auth"
+	"github.com/LeaflowNET/gping/internal/render"
 	"github.com/spf13/pflag"
 	"golang.org/x/term"
 )
@@ -49,6 +54,9 @@ func ResolveInvocation(argv []string) (binName, action string, rest []string) {
 		action = "ping"
 	}
 	rest = argv[1:]
+	if len(rest) == 1 && (rest[0] == "--version" || rest[0] == "-V") {
+		return base, "version", nil
+	}
 	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		switch strings.ToLower(rest[0]) {
 		case "ping", "http", "mtr", "tcp", "dns", "login", "logout", "whoami", "nodes", "install-links", "uninstall", "version", "help":
@@ -119,13 +127,13 @@ func Main(argv []string, version string, stdin io.Reader, stdout, stderr io.Writ
 	}
 }
 
-func buildClient(cf commonFlags, requireProject bool, version string) (*Client, *LeaflowConfig, *AuthManager, error) {
-	cfg, err := LoadConfig(cf.configPath)
+func buildClient(cf commonFlags, requireProject bool, version string) (*gping.Client, *auth.LeaflowConfig, *auth.Manager, error) {
+	cfg, err := auth.LoadConfig(cf.configPath)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	httpCl := &http.Client{Timeout: 45 * time.Second}
-	authMgr, err := NewAuthManager(cfg, cf.ctxName, cf.projectID, httpCl)
+	authMgr, err := auth.NewManager(cfg, cf.ctxName, cf.projectID, httpCl)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -138,57 +146,66 @@ func buildClient(cf commonFlags, requireProject bool, version string) (*Client, 
 	}
 	isInsecureCustomAPI := apiOverride != "" && strings.HasPrefix(strings.ToLower(apiOverride), "http://")
 
-	mode := CallerAnonymous
+	mode := gping.CallerAnonymous
 	projectID := strings.TrimSpace(cf.projectID)
-	hasEnvToken := strings.TrimSpace(os.Getenv(EnvToken)) != ""
+	hasEnvToken := strings.TrimSpace(os.Getenv(gping.EnvToken)) != ""
 
 	if !cf.anon {
 		switch {
 		case projectID != "":
-			mode = CallerCommercial
+			mode = gping.CallerCommercial
 		case requireProject:
-			mode = CallerCommercial
+			mode = gping.CallerCommercial
 			projectID = eff.Project
 		case hasEnvToken && cf.token == "":
-			mode = CallerCommercial
+			mode = gping.CallerCommercial
 			projectID = eff.Project
 		case strings.TrimSpace(cf.token) != "":
-			mode = CallerAccount
+			mode = gping.CallerAccount
 		case !isInsecureCustomAPI:
 			if creds, lErr := authMgr.LoadSnapshot(); lErr == nil && (creds.AccountToken != "" || creds.RefreshToken != "") {
-				mode = CallerAccount
+				mode = gping.CallerAccount
 			}
 		}
 	}
 
-	if mode == CallerCommercial && projectID == "" && !hasEnvToken && strings.TrimSpace(cf.token) == "" {
-		return nil, nil, nil, ErrNeedProject
+	if mode == gping.CallerCommercial && projectID == "" && !hasEnvToken && strings.TrimSpace(cf.token) == "" {
+		return nil, nil, nil, auth.ErrNeedProject
 	}
 
 	apiBase := apiOverride
 	if apiBase == "" {
-		if mode == CallerCommercial {
-			apiBase = eff.ResolveServiceURL("ping", DefaultProjectAPI)
+		if mode == gping.CallerCommercial {
+			apiBase = eff.ResolveServiceURL("ping", gping.DefaultProjectAPI)
 		} else {
-			apiBase = eff.ResolveServiceURL("ping-public", DefaultPublicAPI)
+			apiBase = eff.ResolveServiceURL("ping-public", gping.DefaultPublicAPI)
 		}
 	}
 
-	cl := &Client{
-		BaseURL:           strings.TrimRight(apiBase, "/"),
-		Mode:              mode,
-		ProjectID:         projectID,
-		StaticToken:       strings.TrimSpace(cf.token),
-		AllowInsecureHTTP: cf.allowInsecureHTTP,
-		Auth:              authMgr,
-		HTTP:              httpCl,
-		UserAgent:         "gping/" + version,
+	webBase := strings.TrimSpace(os.Getenv("GPING_WEB_URL"))
+	if webBase == "" {
+		webBase = gping.DefaultWebBase
 	}
+
+	opts := []gping.ClientOption{
+		gping.WithBaseURL(apiBase),
+		gping.WithWebBaseURL(webBase),
+		gping.WithHTTPClient(httpCl),
+		gping.WithUserAgent("gping/" + version),
+		gping.WithAllowInsecureHTTP(cf.allowInsecureHTTP),
+	}
+	if mode != gping.CallerAnonymous {
+		opts = append(opts, gping.WithTokenSource(authMgr))
+	}
+	opts = append(opts, gping.WithMode(mode))
+	cl := gping.NewClient(opts...)
+	cl.ProjectID = projectID
+	cl.StaticToken = strings.TrimSpace(cf.token)
 	return cl, cfg, authMgr, nil
 }
 
 func detectTTY(w io.Writer, noColorFlag bool) (isTTY, useColor bool, width int) {
-	width = 110
+	width = 112
 	if f, ok := w.(*os.File); ok {
 		fd := int(f.Fd())
 		if term.IsTerminal(fd) && !strings.EqualFold(os.Getenv("TERM"), "dumb") {
@@ -307,9 +324,8 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 	}
 
 	pos := fs.Args()
-	var target string
 	// Support dig-style `gdns @1.1.1.1 example.com AAAA`
-	if probeType == "dns" {
+	if probeType == gping.ProbeDNS {
 		var cleanPos []string
 		for _, a := range pos {
 			if strings.HasPrefix(a, "@") && len(a) > 1 && dnsResolver == "" {
@@ -328,14 +344,14 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		printProbeUsage(stderr, binName, probeType, fs)
 		return ExitUsage
 	}
-	target = strings.TrimSpace(pos[0])
+	target := strings.TrimSpace(pos[0])
 
 	if ipv4Only && ipv6Only {
 		fmt.Fprintln(stderr, "error: -4 and -6 cannot be combined")
 		return ExitUsage
 	}
-	if probeType == "ping" && (continuous || (fs.Changed("count") && count == 0)) {
-		probeType = "continuous_ping"
+	if probeType == gping.ProbePing && (continuous || (fs.Changed("count") && count == 0)) {
+		probeType = gping.ProbeContinuousPing
 	}
 	waitChanged := fs.Changed("wait")
 	if waitChanged {
@@ -343,7 +359,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 			fmt.Fprintln(stderr, "error: --wait must be between 0 and 30 seconds")
 			return ExitUsage
 		}
-		if probeType == "continuous_ping" && waitSec > 0 {
+		if probeType == gping.ProbeContinuousPing && waitSec > 0 {
 			fmt.Fprintln(stderr, "error: --wait cannot be used with continuous_ping")
 			return ExitUsage
 		}
@@ -356,7 +372,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		return ExitUsage
 	}
 
-	opts := &DispatchOptions{}
+	opts := &gping.DispatchOptions{}
 	hasOpts := false
 	if ipv4Only {
 		opts.IPVersion = "ipv4"
@@ -374,7 +390,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		hasOpts = true
 	}
 	switch probeType {
-	case "ping":
+	case gping.ProbePing:
 		if fs.Changed("count") && count > 0 {
 			opts.Count = count
 			hasOpts = true
@@ -384,7 +400,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 			opts.PayloadBytes = &v
 			hasOpts = true
 		}
-	case "mtr":
+	case gping.ProbeMTR:
 		if maxHops > 0 {
 			opts.MaxHops = maxHops
 			hasOpts = true
@@ -393,12 +409,12 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 			opts.Cycles = cycles
 			hasOpts = true
 		}
-	case "tcp":
+	case gping.ProbeTCP:
 		if tcpPort > 0 {
 			opts.Port = tcpPort
 			hasOpts = true
 		}
-	case "dns":
+	case gping.ProbeDNS:
 		if dnsType != "" {
 			opts.DNSRecordType = strings.ToUpper(strings.TrimSpace(dnsType))
 			hasOpts = true
@@ -418,7 +434,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 			opts.DNSSEC = true
 			hasOpts = true
 		}
-	case "http":
+	case gping.ProbeHTTP:
 		if httpMethod != "" {
 			opts.HTTPMethod = strings.ToUpper(strings.TrimSpace(httpMethod))
 			hasOpts = true
@@ -464,7 +480,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 				fmt.Fprintf(stderr, "error: invalid -H header %q (expected 'Name: Value')\n", rawH)
 				return ExitUsage
 			}
-			opts.CustomHeaders = append(opts.CustomHeaders, HttpHeader{
+			opts.CustomHeaders = append(opts.CustomHeaders, gping.HTTPHeader{
 				Name:  strings.TrimSpace(k),
 				Value: strings.TrimSpace(v),
 			})
@@ -472,7 +488,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		}
 	}
 
-	sel := &DispatchSelector{
+	sel := &gping.DispatchSelector{
 		Scopes:            cleanUpper(scopes, false),
 		NodeIDs:           cleanUpper(nodeIDs, false),
 		Continents:        cleanUpper(continents, true),
@@ -487,7 +503,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		len(sel.ExcludedCountries)+len(sel.Regions)+len(sel.CarrierCodes) > 0 ||
 		sel.SelectionStrategy != "" || sel.MaxNodes > 0
 
-	payload := CreateDispatchPayload{
+	payload := gping.DispatchRequest{
 		ProbeType: probeType,
 		Target:    target,
 	}
@@ -528,346 +544,71 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		return ExitUsage
 	}
 
-	rs := NewRunState(probeType, target, client.Mode, client.ProjectID, sortBy, verbose)
+	rs := gping.NewRunState(probeType, target, client.Mode, client.ProjectID, sortBy, verbose)
 	var stateMu sync.Mutex
 
-	// Fetch node directory concurrently so labels, countries, and carriers are ready right away.
-	dirCh := make(chan map[string]NodeInfo, 1)
-	go func() {
-		dCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		list, err := client.ListNodes(dCtx, NodeFilter{Scopes: scopes, Limit: 200})
-		m := make(map[string]NodeInfo, len(list))
-		if err == nil {
-			for _, n := range list {
-				m[n.ID] = n
-			}
-		}
-		dirCh <- m
-	}()
-
-	var live *LiveRenderer
-	var prepStop, prepDone chan struct{}
-	stopPrep := func() {
-		if prepStop != nil {
-			close(prepStop)
-			<-prepDone
-			prepStop = nil
-			prepDone = nil
-		}
+	runOpts := []gping.RunOption{
+		gping.WithRunState(rs, &stateMu),
 	}
+	if waitChanged {
+		runOpts = append(runOpts, gping.WithWait(waitSec))
+	} else if asJSONL || (effectiveMode == "stream" && !asJSON && !asMarkdown) {
+		// Callback runs while stateMu is held inside client.Run, serializing stdout writes.
+		runOpts = append(runOpts, gping.WithOnSample(func(sm gping.NodeSample, state *gping.RunState) {
+			if asJSONL {
+				if raw, mErr := json.Marshal(sm); mErr == nil {
+					_, _ = stdout.Write(append(raw, '\n'))
+				}
+				return
+			}
+			fmt.Fprintln(stdout, render.FormatStreamLine(state, sm, useColor))
+		}))
+	}
+
 	if effectiveMode == "live" && isTTY && !asJSON && !asJSONL && !asMarkdown {
-		live = NewLiveRenderer(stdout, useColor, altScreen, width)
+		live := render.NewLiveRenderer(stdout, useColor, altScreen, width)
 		live.Begin()
 		defer live.End("")
-		prepStop = make(chan struct{})
-		prepDone = make(chan struct{})
+
 		client.OnStatus = func(s string) {
 			stateMu.Lock()
 			rs.StatusText = s
 			stateMu.Unlock()
 		}
-		go func(stopCh, doneCh chan struct{}) {
-			defer close(doneCh)
-			ticker := time.NewTicker(80 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopCh:
-					return
-				case <-ticker.C:
-					w := live.Width()
-					stateMu.Lock()
-					rs.Tick++
-					frame := RenderFrame(rs, useColor, w)
-					stateMu.Unlock()
-					live.Draw(frame)
-				}
-			}
-		}(prepStop, prepDone)
-	}
 
-	var waitPtr *int
-	if waitChanged {
-		w := waitSec
-		waitPtr = &w
-	}
-	disp, err := client.CreateDispatch(ctx, payload, waitPtr)
-	stopPrep()
-	if err != nil {
-		if live != nil {
-			live.End("")
-		}
-		if errors.Is(err, context.Canceled) {
-			return ExitPartial
-		}
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
-	}
+		resizeCh, stopResize := render.WatchResize()
+		defer stopResize()
 
-	var dir map[string]NodeInfo
-	dirTimer := time.NewTimer(1500 * time.Millisecond)
-	select {
-	case dir = <-dirCh:
-		dirTimer.Stop()
-	case <-ctx.Done():
-		dirTimer.Stop()
-		if live != nil {
-			live.End("")
+		type runOutcome struct {
+			res *gping.RunResult
+			err error
 		}
-		return ExitPartial
-	case <-dirTimer.C:
-		dir = map[string]NodeInfo{}
-	}
-
-	stateMu.Lock()
-	rs.AttachDispatch(disp, dir)
-	stateMu.Unlock()
-
-	// Synchronous --wait path: render once and exit immediately without opening a WebSocket.
-	if effectiveMode == "wait" {
-		if live != nil {
-			live.End("")
-		}
-		stateMu.Lock()
-		defer stateMu.Unlock()
-		return emitFinal(stdout, rs, asJSON, asJSONL, asMarkdown, useColor, width)
-	}
-
-	// Ensure clean viewer close on exit / Ctrl+C so continuous_ping cancels immediately on agents.
-	defer func() {
-		if disp.ID != "" && disp.ViewerID != "" && !(disp.Completed != nil && *disp.Completed) {
-			cCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_ = client.CloseDispatch(cCtx, disp.ID, disp.ViewerID)
-		}
-	}()
-
-	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
-
-	// Watch terminal resize (SIGWINCH on Unix).
-	resizeCh, stopResize := watchResize()
-	defer stopResize()
-
-	// emitStream must ONLY be called while stateMu is held so stdout writes never interleave.
-	emitStream := func(sm NodeSample) {
-		if asJSONL {
-			raw, mErr := json.Marshal(sm)
-			if mErr == nil {
-				_, _ = stdout.Write(append(raw, '\n'))
-			}
-		} else if effectiveMode == "stream" && !asJSON && !asMarkdown {
-			fmt.Fprintln(stdout, FormatStreamLine(rs, sm, useColor))
-		}
-	}
-
-	// Emit any initial samples returned directly on create.
-	stateMu.Lock()
-	for _, id := range rs.Order {
-		if sm, ok := rs.Samples[id]; ok {
-			emitStream(sm)
-		}
-	}
-	if rs.Done {
-		runCancel()
-	}
-	stateMu.Unlock()
-
-	var (
-		grantMu      sync.Mutex
-		currentGrant = disp.Realtime
-		workers      sync.WaitGroup
-	)
-	getGrant := func() RealtimeGrant {
-		grantMu.Lock()
-		g := currentGrant
-		grantMu.Unlock()
-		return g
-	}
-	setGrant := func(g RealtimeGrant) {
-		grantMu.Lock()
-		currentGrant = g
-		grantMu.Unlock()
-	}
-	renewGrant := func(rCtx context.Context) (RealtimeGrant, bool) {
-		hCtx, cancel := context.WithTimeout(rCtx, 5*time.Second)
-		defer cancel()
-		resp, hErr := client.HeartbeatDispatch(hCtx, disp.ID, disp.ViewerID, true)
-		if hErr != nil || resp == nil {
-			return getGrant(), false
-		}
-		if !resp.Active && probeType != "continuous_ping" {
-			stateMu.Lock()
-			rs.Done = true
-			stateMu.Unlock()
-			runCancel()
-			return getGrant(), false
-		}
-		if resp.Realtime != nil && resp.Realtime.Ticket != "" {
-			setGrant(*resp.Realtime)
-			return *resp.Realtime, true
-		}
-		return getGrant(), false
-	}
-
-	// Heartbeat loop keeping viewer lease alive and renewing WS ticket before its 15m expiry.
-	hbSec := disp.HeartbeatSeconds
-	if hbSec <= 0 {
-		hbSec = 15
-	}
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		ticker := time.NewTicker(time.Duration(hbSec) * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-ticker.C:
-				g := getGrant()
-				wantRenew := !g.ExpiresAt.IsZero() && time.Until(g.ExpiresAt) < 2*time.Minute
-				hCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
-				resp, hErr := client.HeartbeatDispatch(hCtx, disp.ID, disp.ViewerID, wantRenew)
-				cancel()
-				if hErr == nil && resp != nil {
-					if resp.Realtime != nil && resp.Realtime.Ticket != "" {
-						setGrant(*resp.Realtime)
-					}
-					if !resp.Active && probeType != "continuous_ping" {
-						stateMu.Lock()
-						rs.Done = true
-						stateMu.Unlock()
-						runCancel()
-						return
-					}
-				}
-			}
-		}
-	}()
-
-	// Backfill helper (run right after WS subscribe and during reconnect backoff if WS drops).
-	backfill := func() {
-		bCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
-		defer cancel()
-		sr, bErr := client.GetDispatchSamples(bCtx, disp.ID)
-		if bErr != nil || sr == nil {
-			return
-		}
-		stateMu.Lock()
-		rs.MergeIPMeta(sr.IPMetadata)
-		for _, sm := range sr.Samples {
-			if rs.ApplySample(sm) {
-				emitStream(sm)
-			}
-		}
-		if !sr.Active && probeType != "continuous_ping" {
-			rs.Done = true
-			runCancel()
-		}
-		stateMu.Unlock()
-	}
-
-	// Realtime WebSocket reader with ticket renewal, exponential backoff reconnect, and gentle backfill polling.
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		backoff := time.Second
-		maxBackoff := 15 * time.Second
-		if probeType != "continuous_ping" {
-			maxBackoff = 2 * time.Second
-		}
-		for runCtx.Err() == nil {
-			g := getGrant()
-			if !g.ExpiresAt.IsZero() && time.Until(g.ExpiresAt) < 30*time.Second {
-				if ng, ok := renewGrant(runCtx); ok {
-					g = ng
-				}
-			}
-			started := time.Now()
-			sErr := client.StreamRealtime(runCtx, g, probeType, func() {
-				workers.Add(1)
-				go func() {
-					defer workers.Done()
-					backfill()
-				}()
-			}, func(ev LiveEvent) {
-				stateMu.Lock()
-				rs.MergeIPMeta(ev.IPMetadata)
-				if rs.ApplySample(ev.Sample) {
-					emitStream(ev.Sample)
-				}
-				if rs.Done {
-					runCancel()
-				}
-				stateMu.Unlock()
-			})
-			if runCtx.Err() != nil {
-				return
-			}
-			if time.Since(started) >= 10*time.Second {
-				backoff = time.Second
-			}
-			if sErr != nil && errors.Is(sErr, errRealtimeAuthFailed) {
-				renewGrant(runCtx)
-			}
-			// Catch up any samples missed during disconnect without 400ms polling storms.
-			backfill()
-			if runCtx.Err() != nil {
-				return
-			}
-			wait := backoff
-			if backoff < maxBackoff {
-				backoff = min(backoff*2, maxBackoff)
-			}
-			t := time.NewTimer(wait)
-			select {
-			case <-runCtx.Done():
-				t.Stop()
-				return
-			case <-t.C:
-			}
-		}
-	}()
-
-	// Safety deadline for one-shot probes so a dead node never hangs the CLI forever.
-	if probeType != "continuous_ping" {
-		maxWait := 35 * time.Second
-		if probeType == "mtr" {
-			maxWait = 60 * time.Second
-		}
-		workers.Add(1)
+		doneCh := make(chan runOutcome, 1)
 		go func() {
-			defer workers.Done()
-			t := time.NewTimer(maxWait)
-			defer t.Stop()
-			select {
-			case <-runCtx.Done():
-			case <-t.C:
-				backfill()
-				runCancel()
-			}
+			res, rErr := client.Run(ctx, payload, runOpts...)
+			doneCh <- runOutcome{res: res, err: rErr}
 		}()
-	}
 
-	// Render loop for inline live mode.
-	if live != nil {
-		ticker := time.NewTicker(90 * time.Millisecond)
+		ticker := time.NewTicker(85 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-runCtx.Done():
-				runCancel()
-				workers.Wait()
+			case out := <-doneCh:
+				if out.err != nil {
+					live.End("")
+					if errors.Is(out.err, context.Canceled) {
+						return ExitPartial
+					}
+					fmt.Fprintf(stderr, "error: %v\n", out.err)
+					return ExitUsage
+				}
 				w := live.Width()
 				stateMu.Lock()
-				rs.Done = true
-				finalFrame := RenderFrame(rs, useColor, w)
-				code := exitCodeFor(rs)
+				rs.Finalize(ctx.Err() != nil)
+				finalFrame := render.RenderFrame(rs, useColor, w)
 				stateMu.Unlock()
 				live.End(finalFrame)
-				return code
+				return exitCodeFor(out.res)
 			case <-resizeCh:
 				_, _, newW := detectTTY(stdout, cf.noColor)
 				live.SetWidth(newW)
@@ -875,58 +616,60 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 				w := live.Width()
 				stateMu.Lock()
 				rs.Tick++
-				frame := RenderFrame(rs, useColor, w)
+				frame := render.RenderFrame(rs, useColor, w)
 				stateMu.Unlock()
 				live.Draw(frame)
 			}
 		}
 	}
 
-	<-runCtx.Done()
-	runCancel()
-	workers.Wait()
+	res, err := client.Run(ctx, payload, runOpts...)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return ExitPartial
+		}
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return ExitUsage
+	}
 
 	stateMu.Lock()
 	defer stateMu.Unlock()
-	rs.Done = true
-
+	if effectiveMode == "wait" {
+		return emitFinal(stdout, rs, res, asJSON, asJSONL, asMarkdown, useColor, width)
+	}
 	if asJSONL {
-		return exitCodeFor(rs)
+		return exitCodeFor(res)
 	}
 	if asJSON || asMarkdown {
-		return emitFinal(stdout, rs, asJSON, false, asMarkdown, useColor, width)
+		return emitFinal(stdout, rs, res, asJSON, false, asMarkdown, useColor, width)
 	}
-	// Stream mode summary footer cleanly serialized under stateMu after all workers stopped.
-	sum := rs.ComputeSummary()
-	if sum.AvgMs != nil {
-		fmt.Fprintf(stdout, "--- %s: %d/%d ok · min=%s p50=%s p95=%s max=%s avg=%s ---\n",
-			rs.Target, sum.Succeeded, sum.Dispatched,
-			fmtMs(*sum.MinMs), fmtMs(*sum.P50Ms), fmtMs(*sum.P95Ms), fmtMs(*sum.MaxMs), fmtMs(*sum.AvgMs))
-	}
-	return exitCodeFor(rs)
+	_, _ = io.WriteString(stdout, render.RenderStreamFooter(rs, useColor))
+	return exitCodeFor(res)
 }
 
-func emitFinal(w io.Writer, rs *RunState, asJSON, asJSONL, asMarkdown, color bool, width int) int {
+func emitFinal(w io.Writer, rs *gping.RunState, res *gping.RunResult, asJSON, asJSONL, asMarkdown, color bool, width int) int {
 	switch {
 	case asJSON:
 		out := struct {
-			Dispatch   *DispatchResponse     `json:"dispatch"`
-			Nodes      map[string]NodeInfo   `json:"nodes"`
-			Samples    map[string]NodeSample `json:"samples"`
-			IPMetadata map[string]IPMetadata `json:"ip_metadata"`
-			Summary    RenderSummary         `json:"summary"`
+			Dispatch   *gping.Dispatch             `json:"dispatch"`
+			Nodes      map[string]gping.NodeInfo   `json:"nodes"`
+			Samples    map[string]gping.NodeSample `json:"samples"`
+			IPMetadata map[string]gping.IPMetadata `json:"ip_metadata"`
+			Summary    gping.Summary               `json:"summary"`
+			WebURL     string                      `json:"web_url,omitempty"`
 		}{
 			Dispatch:   rs.Dispatch,
 			Nodes:      rs.Nodes,
 			Samples:    rs.Samples,
 			IPMetadata: rs.IPMeta,
 			Summary:    rs.ComputeSummary(),
+			WebURL:     rs.WebURL(),
 		}
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
 	case asJSONL:
-		for _, id := range rs.sortedNodeIDs() {
+		for _, id := range rs.SortedNodeIDs() {
 			if sm, ok := rs.Samples[id]; ok {
 				if raw, err := json.Marshal(sm); err == nil {
 					_, _ = w.Write(append(raw, '\n'))
@@ -934,25 +677,15 @@ func emitFinal(w io.Writer, rs *RunState, asJSON, asJSONL, asMarkdown, color boo
 			}
 		}
 	case asMarkdown:
-		_, _ = io.WriteString(w, RenderMarkdown(rs))
+		_, _ = io.WriteString(w, render.RenderMarkdown(rs))
 	default:
-		_, _ = io.WriteString(w, RenderFrame(rs, color, width))
+		_, _ = io.WriteString(w, render.RenderFrame(rs, color, width))
 	}
-	return exitCodeFor(rs)
+	return exitCodeFor(res)
 }
 
-func exitCodeFor(rs *RunState) int {
-	sum := rs.ComputeSummary()
-	if sum.Dispatched == 0 {
-		return ExitPartial
-	}
-	if rs.ProbeType == "continuous_ping" {
-		if sum.Reported > 0 && sum.AvgLossRate < 1.0 {
-			return ExitOK
-		}
-		return ExitPartial
-	}
-	if sum.Succeeded == sum.Dispatched && sum.Failed == 0 && sum.AvgLossRate < 0.0001 {
+func exitCodeFor(res *gping.RunResult) int {
+	if res != nil && res.AllSucceeded() {
 		return ExitOK
 	}
 	return ExitPartial
@@ -971,40 +704,40 @@ func runLogin(ctx context.Context, args []string, version string, stdout, stderr
 	if err := fs.Parse(args); err != nil {
 		return ExitUsage
 	}
-	cfg, err := LoadConfig(cf.configPath)
+	cfg, err := auth.LoadConfig(cf.configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return ExitUsage
 	}
 	if storeMode != "" {
-		if _, pErr := ParseStorageMode(storeMode); pErr != nil {
+		if _, pErr := auth.ParseStorageMode(storeMode); pErr != nil {
 			fmt.Fprintf(stderr, "error: %v\n", pErr)
 			return ExitUsage
 		}
 		cfg.CredentialStore = storeMode
 		_ = cfg.Save()
 	}
-	mgr, err := NewAuthManager(cfg, cf.ctxName, cf.projectID, &http.Client{Timeout: 30 * time.Second})
+	mgr, err := auth.NewManager(cfg, cf.ctxName, cf.projectID, &http.Client{Timeout: 30 * time.Second})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return ExitUsage
 	}
 	mgr.AllowInsecureHTTP = cf.allowInsecureHTTP
 	_ = version
-	var creds *Credentials
-	if useDevice || isHeadlessEnv() {
-		creds, err = mgr.LoginDevice(ctx, func(dc *DeviceCode) {
+	var creds *auth.Credentials
+	if useDevice || auth.IsHeadlessEnv() {
+		creds, err = mgr.LoginDevice(ctx, func(dc *auth.DeviceCode) {
 			fmt.Fprintf(stdout, "\nOpen this URL to sign in:\n  %s\n\nEnter code:  %s\n\nWaiting for browser approval…\n",
 				firstNonEmpty(dc.CompleteURI, dc.VerificationURI), dc.UserCode)
-			if !noBrowser && !isHeadlessEnv() {
-				openBrowser(firstNonEmpty(dc.CompleteURI, dc.VerificationURI))
+			if !noBrowser && !auth.IsHeadlessEnv() {
+				auth.OpenBrowser(firstNonEmpty(dc.CompleteURI, dc.VerificationURI))
 			}
 		})
 	} else {
 		creds, err = mgr.LoginPKCE(ctx, func(target string) {
-			fmt.Fprintf(stdout, "Opening browser to sign in (context=%s):\n  %s\n", mgr.contextName, target)
+			fmt.Fprintf(stdout, "Opening browser to sign in (context=%s):\n  %s\n", mgr.ContextName(), target)
 			if !noBrowser {
-				openBrowser(target)
+				auth.OpenBrowser(target)
 			}
 		})
 	}
@@ -1016,7 +749,7 @@ func runLogin(ctx context.Context, args []string, version string, stdout, stderr
 	if creds.Offline {
 		sessionKind = "offline (30d idle)"
 	}
-	fmt.Fprintf(stdout, "Signed in as %s (%s · store: %s)\n", firstNonEmpty(creds.Account, "leaflow user"), sessionKind, mgr.store.BackendName())
+	fmt.Fprintf(stdout, "Signed in as %s (%s · store: %s)\n", firstNonEmpty(creds.Account, "leaflow user"), sessionKind, mgr.BackendName())
 	fmt.Fprintln(stdout, "Shared automatically with leaflow, gping, ghttp, gmtr, gtcp, and gdns.")
 	return ExitOK
 }
@@ -1029,12 +762,12 @@ func runLogout(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err := fs.Parse(args); err != nil {
 		return ExitUsage
 	}
-	cfg, err := LoadConfig(cf.configPath)
+	cfg, err := auth.LoadConfig(cf.configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return ExitUsage
 	}
-	mgr, err := NewAuthManager(cfg, cf.ctxName, cf.projectID, nil)
+	mgr, err := auth.NewManager(cfg, cf.ctxName, cf.projectID, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return ExitUsage
@@ -1044,7 +777,7 @@ func runLogout(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return ExitUsage
 	}
-	fmt.Fprintf(stdout, "Logged out of context %q (shared with leaflow CLI).\n", mgr.contextName)
+	fmt.Fprintf(stdout, "Logged out of context %q (shared with leaflow CLI).\n", mgr.ContextName())
 	return ExitOK
 }
 
@@ -1058,33 +791,34 @@ func runWhoami(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return ExitUsage
 	}
-	cfg, err := LoadConfig(cf.configPath)
+	cfg, err := auth.LoadConfig(cf.configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return ExitUsage
 	}
-	mgr, err := NewAuthManager(cfg, cf.ctxName, cf.projectID, nil)
+	mgr, err := auth.NewManager(cfg, cf.ctxName, cf.projectID, nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return ExitUsage
 	}
 	creds, loadErr := mgr.LoadSnapshot()
 	signedIn := loadErr == nil && creds != nil && (creds.AccountToken != "" || creds.RefreshToken != "")
-	envTok := os.Getenv(EnvToken) != ""
+	envTok := os.Getenv(gping.EnvToken) != ""
+	eff := mgr.Effective()
 
 	info := map[string]any{
-		"context":          mgr.contextName,
-		"issuer":           mgr.eff.Issuer,
-		"client_id":        mgr.eff.ClientID,
-		"project":          mgr.eff.Project,
+		"context":          mgr.ContextName(),
+		"issuer":           eff.Issuer,
+		"client_id":        eff.ClientID,
+		"project":          eff.Project,
 		"signed_in":        signedIn,
 		"env_scoped_token": envTok,
-		"credential_store": mgr.store.BackendName(),
-		"public_api":       mgr.eff.ResolveServiceURL("ping-public", DefaultPublicAPI),
-		"project_api":      mgr.eff.ResolveServiceURL("ping", DefaultProjectAPI),
+		"credential_store": mgr.BackendName(),
+		"public_api":       eff.ResolveServiceURL("ping-public", gping.DefaultPublicAPI),
+		"project_api":      eff.ResolveServiceURL("ping", gping.DefaultProjectAPI),
 	}
 	if signedIn {
-		info["account"] = firstNonEmpty(creds.Account, readJWTSubject(creds.AccountToken))
+		info["account"] = firstNonEmpty(creds.Account, auth.ReadJWTSubject(creds.AccountToken))
 		info["offline"] = creds.Offline
 		info["account_expires"] = creds.AccountExpires
 		if creds.ProjectID != "" {
@@ -1097,18 +831,18 @@ func runWhoami(_ context.Context, args []string, stdout, stderr io.Writer) int {
 		_ = enc.Encode(info)
 		return ExitOK
 	}
-	fmt.Fprintf(stdout, "Context:  %s\n", mgr.contextName)
+	fmt.Fprintf(stdout, "Context:  %s\n", mgr.ContextName())
 	switch {
 	case envTok:
-		fmt.Fprintf(stdout, "Auth:     %s (CI scoped token)\n", EnvToken)
+		fmt.Fprintf(stdout, "Auth:     %s (CI scoped token)\n", gping.EnvToken)
 	case signedIn:
-		fmt.Fprintf(stdout, "Auth:     signed in as %s (offline=%v)\n", firstNonEmpty(creds.Account, readJWTSubject(creds.AccountToken), "unknown"), creds.Offline)
-		fmt.Fprintf(stdout, "Store:    %s\n", mgr.store.BackendName())
+		fmt.Fprintf(stdout, "Auth:     signed in as %s (offline=%v)\n", firstNonEmpty(creds.Account, auth.ReadJWTSubject(creds.AccountToken), "unknown"), creds.Offline)
+		fmt.Fprintf(stdout, "Store:    %s\n", mgr.BackendName())
 	default:
 		fmt.Fprintln(stdout, "Auth:     anonymous (run `gping login` or `leaflow login` for higher quota)")
 	}
-	if mgr.eff.Project != "" {
-		fmt.Fprintf(stdout, "Project:  %s\n", mgr.eff.Project)
+	if eff.Project != "" {
+		fmt.Fprintf(stdout, "Project:  %s\n", eff.Project)
 	}
 	fmt.Fprintf(stdout, "Public:   %s\n", info["public_api"])
 	fmt.Fprintf(stdout, "Project:  %s\n", info["project_api"])
@@ -1139,7 +873,7 @@ func runNodes(ctx context.Context, args []string, version string, stdout, stderr
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return ExitUsage
 	}
-	nodes, err := cl.ListNodes(ctx, NodeFilter{
+	nodes, err := cl.ListNodes(ctx, gping.NodeFilter{
 		Scopes:        scopes,
 		Online:        onlineOnly,
 		CountryCode:   country,
@@ -1160,52 +894,7 @@ func runNodes(ctx context.Context, args []string, version string, stdout, stderr
 		return ExitOK
 	}
 	_, useColor, _ := detectTTY(stdout, cf.noColor)
-	c := styler{on: useColor}
-	fmt.Fprintf(stdout, "%s  %s  %s  %s  %s  %s  %s\n",
-		c.dim(padRight("ID", 26)),
-		c.dim(padRight("NAME", 22)),
-		c.dim(padRight("LOC", 12)),
-		c.dim(padRight("CARRIER / ISP", 18)),
-		c.dim(padRight("STACK", 7)),
-		c.dim(padRight("SCOPE", 11)),
-		c.dim("STATE"),
-	)
-	for _, n := range nodes {
-		loc := derefStr(n.Location.CountryCode)
-		if rc := derefStr(n.Location.RegionCode); rc != "" {
-			loc = rc
-		}
-		car := derefStr(n.Network.PrimaryCarrierCode)
-		if car == "" {
-			car = derefStr(n.Network.ISPName)
-		}
-		stack := ""
-		if n.Network.SupportsIPv4 {
-			stack += "v4"
-		}
-		if n.Network.SupportsIPv6 {
-			if stack != "" {
-				stack += "/"
-			}
-			stack += "v6"
-		}
-		state := c.wrap(ansiSlate, "offline")
-		if n.Online && n.Schedulable {
-			state = c.wrap(ansiEmerald, "online")
-		} else if n.Online {
-			state = c.wrap(ansiAmber, "draining")
-		}
-		fmt.Fprintf(stdout, "%s  %s  %s  %s  %s  %s  %s\n",
-			c.dim(n.ID),
-			padRight(truncateWidth(n.Name, 22), 22),
-			padRight(truncateWidth(loc, 12), 12),
-			padRight(truncateWidth(car, 18), 18),
-			padRight(stack, 7),
-			padRight(n.Scope, 11),
-			state,
-		)
-	}
-	fmt.Fprintf(stdout, "\n%s\n", c.dim(fmt.Sprintf("%d node(s) · endpoint %s (%s)", len(nodes), cl.BaseURL, cl.Mode)))
+	_, _ = io.WriteString(stdout, render.RenderNodesTable(nodes, cl.BaseURL, cl.Mode, useColor))
 	return ExitOK
 }
 
@@ -1345,7 +1034,6 @@ func normalizeWaitArgsForFlags(args []string, fs *pflag.FlagSet) []string {
 				}
 				if fs != nil {
 					if f := fs.ShorthandLookup(ch); f != nil && f.NoOptDefVal == "" {
-						// Remaining chars in this token are the flag's inline value; otherwise next arg is.
 						if j == len(shorts)-1 {
 							expectsVal = true
 						}
@@ -1443,7 +1131,9 @@ Examples:
   ghttp https://example.com --http3 -v
   gdns @1.1.1.1:853 one.one.one.one HTTPS --dot
   gping --project <uuid> --private 10.0.0.1
-`, binName, version, binName)
+
+%s · %s
+`, binName, version, binName, gping.InviteText, gping.InviteURL)
 }
 
 func printProbeUsage(w io.Writer, binName, probeType string, fs *pflag.FlagSet) {

@@ -26,6 +26,9 @@ func FetchAndSolveAltcha(ctx context.Context, client *http.Client, apiBase, bear
 }
 
 func fetchAndSolveAltcha(ctx context.Context, client *http.Client, apiBase, bearerToken string, allowInsecureHTTP bool) (string, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
 	u := strings.TrimRight(apiBase, "/") + "/v1/challenge"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
