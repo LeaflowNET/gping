@@ -70,9 +70,9 @@ ghttp https://example.com --http3 -v
 ghttp https://example.com --slow        # Staggered slow mode (WAF/rate-limit friendly, HTTP only)
 ghttp https://example.com -X HEAD -H "Accept: application/json"
 
-# MTR route trace
-gmtr 1.1.1.1
-gmtr 1.1.1.1 --country HK
+# MTR route trace (requires explicit node selection; interactive picker in TTY)
+gmtr 1.1.1.1 --node <node-ulid>
+gmtr 1.1.1.1 --country HK             # Interactive picker filtered to HK nodes in TTY
 
 # TCP handshake check
 gtcp 1.1.1.1:443

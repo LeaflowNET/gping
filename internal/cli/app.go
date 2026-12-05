@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -119,8 +121,7 @@ func Main(argv []string, version string, stdin io.Reader, stdout, stderr io.Writ
 	case "uninstall":
 		return runUninstall(ctx, argv[0], rest, stdin, stdout, stderr)
 	case "ping", "http", "mtr", "tcp", "dns":
-		_ = stdin
-		return runProbe(ctx, binName, action, rest, version, stdout, stderr)
+		return runProbe(ctx, binName, action, rest, version, stdin, stdout, stderr)
 	default:
 		printRootUsage(stderr, binName, version)
 		return ExitUsage
@@ -219,7 +220,63 @@ func detectTTY(w io.Writer, noColorFlag bool) (isTTY, useColor bool, width int) 
 	return isTTY, useColor, width
 }
 
-func runProbe(ctx context.Context, binName, probeType string, args []string, version string, stdout, stderr io.Writer) int {
+func isInteractiveReader(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	return term.IsTerminal(int(f.Fd()))
+}
+
+func promptSelectMTRNode(in io.Reader, out io.Writer, nodes []gping.NodeInfo) (gping.NodeInfo, error) {
+	if len(nodes) == 0 {
+		return gping.NodeInfo{}, errors.New("no online MTR-capable probe nodes match your filters")
+	}
+	fmt.Fprintln(out, "Select a probe node for MTR (auto-assignment is disabled):")
+	for i, n := range nodes {
+		cc := gping.DerefString(n.Location.CountryCode)
+		if cc == "" {
+			cc = "--"
+		}
+		car := ""
+		if len(n.Network.Carriers) > 0 {
+			cb := n.Network.Carriers[0]
+			car = firstNonEmpty(cb.ShortName, cb.DisplayName, cb.Code)
+		}
+		car = firstNonEmpty(car, gping.DerefString(n.Network.PrimaryCarrierCode), gping.DerefString(n.Network.ISPName))
+		meta := ""
+		if car != "" {
+			meta = " · " + car
+		}
+		if spName, _, ok := gping.CleanNodeSponsor(n.Sponsor); ok {
+			meta += " · sponsor: " + spName
+		}
+		fmt.Fprintf(out, "  [%d] %s %s%s (%s)\n", i+1, cc, n.Name, meta, n.ID)
+	}
+	reader := bufio.NewReader(in)
+	for {
+		fmt.Fprintf(out, "Choose node [1-%d] (q to cancel): ", len(nodes))
+		line, err := reader.ReadString('\n')
+		if err != nil && strings.TrimSpace(line) == "" {
+			return gping.NodeInfo{}, errors.New("selection cancelled")
+		}
+		choice := strings.TrimSpace(line)
+		if choice == "" || strings.EqualFold(choice, "q") || strings.EqualFold(choice, "quit") {
+			return gping.NodeInfo{}, errors.New("selection cancelled")
+		}
+		if idx, pErr := strconv.Atoi(choice); pErr == nil && idx >= 1 && idx <= len(nodes) {
+			return nodes[idx-1], nil
+		}
+		for _, n := range nodes {
+			if strings.EqualFold(choice, n.ID) || strings.EqualFold(choice, n.Name) {
+				return n, nil
+			}
+		}
+		fmt.Fprintf(out, "Invalid choice %q — enter a number between 1 and %d, a node ID, or q.\n", choice, len(nodes))
+	}
+}
+
+func runProbe(ctx context.Context, binName, probeType string, args []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := pflag.NewFlagSet(binName+" "+probeType, pflag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var cf commonFlags
@@ -497,9 +554,75 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		}
 	}
 
+	cleanedNodeIDs := cleanUpper(nodeIDs, false)
+	if probeType == gping.ProbeMTR {
+		if len(cleanedNodeIDs) > 1 && client.Mode != gping.CallerCommercial {
+			fmt.Fprintln(stderr, "error: mtr supports only 1 probe node at a time (--node <id>)")
+			return ExitUsage
+		}
+		if len(cleanedNodeIDs) == 0 {
+			outIsTTY, _, _ := detectTTY(stdout, cf.noColor)
+			errIsTTY, _, _ := detectTTY(stderr, cf.noColor)
+			if !isInteractiveReader(stdin) || (!outIsTTY && !errIsTTY) {
+				fmt.Fprintln(stderr, "error: mtr requires selecting a specific probe node via --node <id> (auto-assignment is disabled; run 'gping nodes --probe mtr' to list available nodes)")
+				return ExitUsage
+			}
+			listCtx, listCancel := context.WithTimeout(ctx, 10*time.Second)
+			candidates, lErr := client.ListNodes(listCtx, gping.NodeFilter{
+				Scopes:          cleanUpper(scopes, false),
+				Online:          true,
+				SchedulableOnly: true,
+				ProbeType:       gping.ProbeMTR,
+				Limit:           200,
+			})
+			listCancel()
+			if lErr != nil {
+				fmt.Fprintf(stderr, "error: failed to list MTR nodes: %v\n", lErr)
+				return ExitUsage
+			}
+			cSet := toStringSet(cleanUpper(countries, true))
+			xSet := toStringSet(cleanUpper(excludes, true))
+			rSet := toStringSet(cleanUpper(regions, true))
+			ctSet := toStringSet(cleanUpper(continents, true))
+			carSet := toStringSet(cleanUpper(carriers, false))
+			var filtered []gping.NodeInfo
+			for _, n := range candidates {
+				if !n.Online || !n.Schedulable {
+					continue
+				}
+				cc := strings.ToUpper(gping.DerefString(n.Location.CountryCode))
+				rc := strings.ToUpper(gping.DerefString(n.Location.RegionCode))
+				ct := strings.ToUpper(gping.DerefString(n.Location.ContinentCode))
+				if len(cSet) > 0 && !cSet[cc] {
+					continue
+				}
+				if len(xSet) > 0 && xSet[cc] {
+					continue
+				}
+				if len(rSet) > 0 && !rSet[rc] {
+					continue
+				}
+				if len(ctSet) > 0 && !ctSet[ct] {
+					continue
+				}
+				if len(carSet) > 0 && !nodeMatchesCarrier(n, carSet) {
+					continue
+				}
+				filtered = append(filtered, n)
+			}
+			picked, pErr := promptSelectMTRNode(stdin, stderr, filtered)
+			if pErr != nil {
+				fmt.Fprintf(stderr, "error: %v\n", pErr)
+				return ExitUsage
+			}
+			cleanedNodeIDs = []string{picked.ID}
+			maxNodes = 1
+		}
+	}
+
 	sel := &gping.DispatchSelector{
 		Scopes:            cleanUpper(scopes, false),
-		NodeIDs:           cleanUpper(nodeIDs, false),
+		NodeIDs:           cleanedNodeIDs,
 		Continents:        cleanUpper(continents, true),
 		Countries:         cleanUpper(countries, true),
 		ExcludedCountries: cleanUpper(excludes, true),
@@ -507,6 +630,14 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		CarrierCodes:      cleanUpper(carriers, false),
 		SelectionStrategy: strings.TrimSpace(strategy),
 		MaxNodes:          maxNodes,
+	}
+	if probeType == gping.ProbeMTR && client.Mode != gping.CallerCommercial {
+		sel.Continents = nil
+		sel.Countries = nil
+		sel.ExcludedCountries = nil
+		sel.Regions = nil
+		sel.CarrierCodes = nil
+		sel.MaxNodes = 1
 	}
 	hasSel := len(sel.Scopes)+len(sel.NodeIDs)+len(sel.Continents)+len(sel.Countries)+
 		len(sel.ExcludedCountries)+len(sel.Regions)+len(sel.CarrierCodes) > 0 ||
@@ -902,8 +1033,8 @@ func runNodes(ctx context.Context, args []string, version string, stdout, stderr
 		_ = enc.Encode(nodes)
 		return ExitOK
 	}
-	_, useColor, _ := detectTTY(stdout, cf.noColor)
-	_, _ = io.WriteString(stdout, render.RenderNodesTable(nodes, cl.BaseURL, cl.Mode, useColor))
+	_, useColor, width := detectTTY(stdout, cf.noColor)
+	_, _ = io.WriteString(stdout, render.RenderNodesTable(nodes, cl.BaseURL, cl.Mode, useColor, width))
 	return ExitOK
 }
 
@@ -1108,6 +1239,29 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+func toStringSet(items []string) map[string]bool {
+	if len(items) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(items))
+	for _, it := range items {
+		m[it] = true
+	}
+	return m
+}
+
+func nodeMatchesCarrier(n gping.NodeInfo, want map[string]bool) bool {
+	if pc := strings.TrimSpace(gping.DerefString(n.Network.PrimaryCarrierCode)); pc != "" && want[pc] {
+		return true
+	}
+	for _, c := range n.Network.Carriers {
+		if want[strings.TrimSpace(c.Code)] {
+			return true
+		}
+	}
+	return false
+}
+
 func printRootUsage(w io.Writer, binName, version string) {
 	fmt.Fprintf(w, `ping.je — Leaflow Ping global network CLI (%s %s)
 
@@ -1117,7 +1271,7 @@ Login state is shared with "leaflow" CLI (~/.config/leaflow/config.yaml + OS key
 Usage:
   gping <target> [flags]                 Global ICMP ping (-c 0 / -t for continuous)
   ghttp <url> [flags]                    Global HTTP/1.1, H2, H3 timing waterfall & TLS
-  gmtr  <target> [flags]                 Global MTR hop-by-hop route trace
+  gmtr  <target> --node <id> [flags]     MTR hop-by-hop route trace (interactive picker in TTY)
   gtcp  <host:port> [flags]              Global TCP handshake check
   gdns  [@resolver] <domain> [type]      Global DNS lookup (UDP / --tcp / --dot)
 

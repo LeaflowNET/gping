@@ -437,3 +437,61 @@ func TestSlowFlagHTTPOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestMTRRequiresExplicitNodeSelection(t *testing.T) {
+	var gotNodeIDs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/challenge":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/nodes":
+			_, _ = w.Write([]byte(`{"items":[{"id":"01NODE00000000000000000001","scope":"official","name":"hk-1","location":{"country_code":"HK"},"network":{"supports_ipv4":true},"online":true,"schedulable":true}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/dispatches":
+			var body struct {
+				Selector struct {
+					NodeIDs []string `json:"node_ids"`
+				} `json:"selector"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotNodeIDs = body.Selector.NodeIDs
+			_, _ = w.Write([]byte(`{"id":"01DISP00000000000000000002","viewer_id":"00000000-0000-0000-0000-000000000001","probe_type":"mtr","target":"1.1.1.1","canonical_target":"1.1.1.1","node_ids":["01NODE00000000000000000001"],"completed":true,"samples":{"01NODE00000000000000000001":{"node_id":"01NODE00000000000000000001","sequence":1,"terminal":true,"succeeded":true,"emitted_at":"2026-12-05T00:00:00Z","mtr":{"resolved_ip":"1.1.1.1","hops":[{"hop":1,"ip":"1.1.1.1","sent_count":3,"received_count":3,"lost_count":0,"packet_loss_rate":0,"last_ms":1.2,"avg_ms":1.2,"min_ms":1.1,"max_ms":1.3}]}}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Non-TTY without --node must fail with ExitUsage (never auto-assign).
+	var out, errBuf bytes.Buffer
+	if code := Main([]string{"gmtr", "--anon", "--api", srv.URL, "1.1.1.1"}, "0.3.1", strings.NewReader(""), &out, &errBuf); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for gmtr without --node, got %d stderr=%s", code, errBuf.String())
+	}
+	// Multiple --node IDs on public MTR must fail with ExitUsage.
+	errBuf.Reset()
+	if code := Main([]string{"gmtr", "--anon", "--api", srv.URL, "--node", "n1,n2", "1.1.1.1"}, "0.3.1", strings.NewReader(""), &out, &errBuf); code != ExitUsage {
+		t.Fatalf("expected ExitUsage for gmtr with 2 nodes, got %d stderr=%s", code, errBuf.String())
+	}
+	// Explicit single --node succeeds and sends node_ids=[id].
+	out.Reset()
+	errBuf.Reset()
+	code := Main([]string{"gmtr", "--anon", "--api", srv.URL, "--wait", "5", "--node", "01NODE00000000000000000001", "1.1.1.1"}, "0.3.1", strings.NewReader(""), &out, &errBuf)
+	if code != ExitOK || len(gotNodeIDs) != 1 || gotNodeIDs[0] != "01NODE00000000000000000001" {
+		t.Fatalf("expected gmtr --node success, code=%d nodeIDs=%v stderr=%s", code, gotNodeIDs, errBuf.String())
+	}
+
+	// Interactive promptSelectMTRNode picks chosen index cleanly and honors cancel ('q').
+	cc := "HK"
+	nodes := []gping.NodeInfo{
+		{ID: "01NODE1", Name: "hk-1", Location: gping.NodeLocation{CountryCode: &cc}},
+		{ID: "01NODE2", Name: "hk-2", Location: gping.NodeLocation{CountryCode: &cc}},
+	}
+	var promptOut bytes.Buffer
+	picked, err := promptSelectMTRNode(strings.NewReader("2\n"), &promptOut, nodes)
+	if err != nil || picked.ID != "01NODE2" {
+		t.Fatalf("promptSelectMTRNode picked=%+v err=%v", picked, err)
+	}
+	if _, err := promptSelectMTRNode(strings.NewReader("q\n"), &promptOut, nodes); err == nil {
+		t.Fatalf("expected cancel error on 'q'")
+	}
+}

@@ -216,3 +216,70 @@ func TestSponsorOSC8LinksStripANSIAndMarkdown(t *testing.T) {
 		t.Fatalf("unexpected nodes table:\n%s", StripANSI(nodesOut))
 	}
 }
+
+func TestFullWidthTableLayoutAndDNSWrapping(t *testing.T) {
+	ccJP, ccCN := "JP", "CN"
+	spURL := "https://leaflow.net"
+	ispJP := "Back Waves Limited"
+	ispCN := "China BGP"
+	orgBaidu := "Beijing Baidu Netcom Science Technology Co., Ltd."
+	asn := int64(55967)
+	city := "Central"
+	ccHK := "HK"
+
+	rs := gping.NewRunState(gping.ProbeDNS, "www.baidu.com", gping.CallerAccount, "", "rtt", false)
+	dir := map[string]gping.NodeInfo{
+		"n1": {
+			ID: "n1", Name: "BackWaves JP | TKY | Global 03",
+			Location: gping.NodeLocation{CountryCode: &ccJP},
+			Network:  gping.NodeNetworkSummary{ISPName: &ispJP, SupportsIPv4: true, SupportsIPv6: true},
+			Online:   true, Schedulable: true,
+		},
+		"n2": {
+			ID: "n2", Name: "pingje-cn-guangzhou",
+			Location: gping.NodeLocation{CountryCode: &ccCN},
+			Network:  gping.NodeNetworkSummary{ISPName: &ispCN, SupportsIPv4: true},
+			Sponsor:  &gping.NodeSponsor{Name: "Leaflow", URL: &spURL},
+			Online:   true, Schedulable: true,
+		},
+	}
+	rs.AttachDispatch(&gping.Dispatch{ID: "d-dns", ProbeType: gping.ProbeDNS, Target: "www.baidu.com", NodeIDs: []string{"n1", "n2"}}, dir)
+	rs.MergeIPMeta(map[string]gping.IPMetadata{
+		"103.235.46.96": {IP: "103.235.46.96", CountryCode: &ccHK, City: &city, Org: &orgBaidu, ASN: &asn},
+	})
+	answers := []gping.DNSRecord{
+		{Type: "CNAME", Value: "www.a.shifen.com.", TTL: 1191},
+		{Type: "CNAME", Value: "www.wshifen.com.", TTL: 299},
+		{Type: "A", Value: "103.235.46.96", TTL: 299},
+	}
+	rs.ApplySample(gping.NodeSample{
+		NodeID: "n1", Sequence: 1, Terminal: true, Succeeded: true,
+		DNS: &gping.DNSSample{ResolverUsed: "1.1.1.1", Transport: "udp", Rcode: "NOERROR", QueryMs: 2.04, Answers: answers},
+	})
+	rs.ApplySample(gping.NodeSample{
+		NodeID: "n2", Sequence: 1, Terminal: true, Succeeded: true,
+		DNS: &gping.DNSSample{ResolverUsed: "1.1.1.1", Transport: "udp", Rcode: "NOERROR", QueryMs: 50.0, Answers: answers},
+	})
+
+	// On a 220-col terminal, node name, carrier + sponsor, and full DNS answers must NOT truncate.
+	wide := StripANSI(RenderFrame(rs, false, 220))
+	for _, want := range []string{
+		"BackWaves JP | TKY | Global 03",
+		"Back Waves Limited",
+		"China BGP · Leaflow",
+		"www.a.shifen.com.",
+		"www.wshifen.com.",
+		"103.235.46.96",
+		"AS55967",
+	} {
+		if !strings.Contains(wide, want) {
+			t.Fatalf("expected full untruncated %q at width=220:\n%s", want, wide)
+		}
+	}
+
+	// RenderNodesTable expands NAME cleanly when given width=180.
+	wideNodes := StripANSI(RenderNodesTable([]gping.NodeInfo{dir["n1"], dir["n2"]}, gping.DefaultPublicAPI, gping.CallerAnonymous, false, 180))
+	if !strings.Contains(wideNodes, "BackWaves JP | TKY | Global 03") {
+		t.Fatalf("expected full node name in wide nodes table:\n%s", wideNodes)
+	}
+}

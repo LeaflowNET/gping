@@ -337,19 +337,113 @@ func clampWidth(width, minW, maxW int) int {
 	return width
 }
 
+func growCol(cur *int, want, maxCap int, extra *int) {
+	if *extra <= 0 || want <= *cur {
+		return
+	}
+	target := want
+	if maxCap > 0 && target > maxCap {
+		target = maxCap
+	}
+	if target <= *cur {
+		return
+	}
+	add := min(target-*cur, *extra)
+	*cur += add
+	*extra -= add
+}
+
+func measureRowWidths(rs *gping.RunState) (maxNode, maxCar, maxSponsor int) {
+	for _, id := range rs.SortedNodeIDs() {
+		cc, name := rs.NodeCountryAndName(id)
+		nw := runewidth.StringWidth(name)
+		if cc != "" {
+			nw += 3
+		} else {
+			nw = runewidth.StringWidth(rs.NodeDisplayName(id))
+		}
+		if nw > maxNode {
+			maxNode = nw
+		}
+
+		car := rs.CarrierLabel(id)
+		cw := runewidth.StringWidth(car)
+		if spName, _, hasSp := rs.Sponsor(id); hasSp {
+			sw := runewidth.StringWidth(spName)
+			if sw > maxSponsor {
+				maxSponsor = sw
+			}
+			if car == "" || car == "—" {
+				cw = sw
+			} else {
+				cw += runewidth.StringWidth(" · ") + sw
+			}
+		}
+		if cw > maxCar {
+			maxCar = cw
+		}
+	}
+	return maxNode, maxCar, maxSponsor
+}
+
+func wrapCommaItems(items []string, maxW, maxLines int) []string {
+	if len(items) == 0 {
+		return []string{"— (0 answers)"}
+	}
+	if maxW < 12 {
+		maxW = 12
+	}
+	var lines []string
+	cur := ""
+	for i, item := range items {
+		if cur == "" {
+			if runewidth.StringWidth(item) > maxW {
+				cur = truncateWidth(item, maxW)
+			} else {
+				cur = item
+			}
+			continue
+		}
+		cand := cur + ", " + item
+		if runewidth.StringWidth(cand) <= maxW {
+			cur = cand
+			continue
+		}
+		if maxLines > 0 && len(lines)+1 >= maxLines {
+			rem := len(items) - i
+			suffix := fmt.Sprintf(" (+%d more)", rem)
+			budget := max(4, maxW-runewidth.StringWidth(suffix))
+			lines = append(lines, truncateWidth(cur, budget)+suffix)
+			return lines
+		}
+		lines = append(lines, cur)
+		if runewidth.StringWidth(item) > maxW {
+			cur = truncateWidth(item, maxW)
+		} else {
+			cur = item
+		}
+	}
+	if cur != "" {
+		lines = append(lines, cur)
+	}
+	return lines
+}
+
 func renderPingTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
 	compact := width < 100
+	maxNode, maxCar, _ := measureRowWidths(rs)
+	const fixedW = 2 + 6 + 7 + 7 + 7 + 7*2 // icon(2) + LOSS + MIN + AVG + MAX + 7 gaps
 	nodeW, carW, ipW, barW := 24, 15, 34, 16
 	if compact {
 		nodeW, carW, ipW, barW = 18, 10, 20, 10
-	} else if width > 120 {
-		extra := min(width-120, 34)
-		ipW += extra / 2
-		nodeW += (extra * 3) / 10
-		carW += extra - extra/2 - (extra*3)/10
+	} else {
+		extra := max(0, width-(fixedW+nodeW+carW+ipW+barW))
+		growCol(&carW, maxCar, 48, &extra)
+		growCol(&nodeW, maxNode, 48, &extra)
+		growCol(&barW, 24, 30, &extra)
+		ipW += extra
 	}
-	// Fixed numeric columns: icon(2) + nodeW + 2 + carW + 2 + ipW + 2 + 6 + 2 + 7 + 2 + 7 + 2 + 7 + 2 + barW
-	totalW := clampWidth(2+nodeW+2+carW+2+ipW+2+6+2+7+2+7+2+7+2+barW, 60, width)
+	totalW := clampWidth(fixedW+nodeW+carW+ipW+barW, 60, width)
 	maxRtt := maxObservedRTT(rs)
 	expectedCount := rs.ExpectedPingCount()
 
@@ -500,15 +594,22 @@ func pingFailureText(rs *gping.RunState, sm gping.NodeSample) string {
 }
 
 func renderContinuousPingTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
+	compact := width < 102
+	maxNode, maxCar, _ := measureRowWidths(rs)
+	const fixedW = 2 + 4 + 6 + 7 + 7 + 7*2
 	nodeW, carW, ipW, sparkW := 22, 13, 24, 24
-	if width < 102 {
+	if compact {
 		nodeW, carW, ipW, sparkW = 16, 10, 16, 14
-	} else if width > 122 {
-		extra := min(width-122, 28)
-		sparkW += extra / 2
-		ipW += extra - extra/2
+	} else {
+		extra := max(0, width-(fixedW+nodeW+carW+ipW+sparkW))
+		growCol(&carW, maxCar, 48, &extra)
+		growCol(&nodeW, maxNode, 48, &extra)
+		sparkAdd := min(extra/2, max(0, 60-sparkW))
+		sparkW += sparkAdd
+		extra -= sparkAdd
+		ipW += extra
 	}
-	totalW := clampWidth(2+nodeW+2+carW+2+ipW+2+4+2+6+2+7+2+7+2+sparkW, 60, width)
+	totalW := clampWidth(fixedW+nodeW+carW+ipW+sparkW, 60, width)
 	writeRule(b, c, totalW)
 	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s\n",
 		c.header(padRight("NODE", nodeW)),
@@ -586,22 +687,34 @@ func renderContinuousPingTable(b *strings.Builder, rs *gping.RunState, c styler,
 
 func renderHTTPTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
 	compact := width < 112
+	maxNode, _, maxSp := measureRowWidths(rs)
 	showSponsor := len(rs.UniqueSponsors()) > 0 && width >= 108
-	spW := 12
+	spW := 10
+	if showSponsor {
+		spW = max(7, min(maxSp, 14))
+	}
+	const baseFixedW = 2 + 4 + 5 + 6 + 6 + 6 + 7 + 7 + 9*2
 	nodeW, ipW, wfW := 22, 28, 16
 	if compact {
 		nodeW, ipW, wfW = 16, 18, 10
-	} else if width > 128 {
-		extra := min(width-128, 28)
-		ipW += extra / 2
-		nodeW += (extra * 3) / 10
-		wfW += extra - extra/2 - (extra*3)/10
+	} else {
+		used := baseFixedW + nodeW + ipW + wfW
+		if showSponsor {
+			used += 2 + spW
+		}
+		extra := max(0, width-used)
+		if showSponsor {
+			growCol(&spW, maxSp, 28, &extra)
+		}
+		growCol(&nodeW, maxNode, 48, &extra)
+		growCol(&wfW, 24, 30, &extra)
+		ipW += extra
+		if showSponsor && width < used && ipW > 20 {
+			shrink := min(used-width, ipW-20)
+			ipW -= shrink
+		}
 	}
-	if showSponsor && !compact && ipW > 22 {
-		ipW -= 4
-		wfW = max(12, wfW-2)
-	}
-	rawW := 2 + nodeW + 2 + 4 + 2 + 5 + 2 + ipW + 2 + 6 + 2 + 6 + 2 + 6 + 2 + 7 + 2 + 7 + 2 + wfW
+	rawW := baseFixedW + nodeW + ipW + wfW
 	if showSponsor {
 		rawW += 2 + spW
 	}
@@ -729,15 +842,19 @@ func renderHTTPTable(b *strings.Builder, rs *gping.RunState, c styler, width int
 
 func renderTCPTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
 	compact := width < 100
+	maxNode, maxCar, _ := measureRowWidths(rs)
+	const fixedW = 2 + 5 + 5 + 7 + 7 + 7*2
 	nodeW, carW, ipW, barW := 24, 14, 32, 16
 	if compact {
 		nodeW, carW, ipW, barW = 16, 10, 20, 10
-	} else if width > 120 {
-		extra := min(width-120, 28)
-		ipW += extra / 2
-		nodeW += extra - extra/2
+	} else {
+		extra := max(0, width-(fixedW+nodeW+carW+ipW+barW))
+		growCol(&carW, maxCar, 48, &extra)
+		growCol(&nodeW, maxNode, 48, &extra)
+		growCol(&barW, 24, 30, &extra)
+		ipW += extra
 	}
-	totalW := clampWidth(2+nodeW+2+carW+2+ipW+2+5+2+5+2+7+2+7+2+barW, 60, width)
+	totalW := clampWidth(fixedW+nodeW+carW+ipW+barW, 60, width)
 	maxRtt := maxObservedRTT(rs)
 
 	writeRule(b, c, totalW)
@@ -814,12 +931,32 @@ func renderTCPTable(b *strings.Builder, rs *gping.RunState, c styler, width int)
 }
 
 func renderDNSTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
-	nodeW, carW, resW := 22, 13, 18
-	if width < 100 {
-		nodeW, carW, resW = 16, 10, 15
+	compact := width < 100
+	maxNode, maxCar, _ := measureRowWidths(rs)
+	maxRes := len("RESOLVER")
+	for _, sm := range rs.Samples {
+		if sm.DNS != nil {
+			rw := runewidth.StringWidth(sm.DNS.ResolverUsed + " (" + strings.ToUpper(sm.DNS.Transport) + ")")
+			if rw > maxRes {
+				maxRes = rw
+			}
+		}
 	}
-	ansW := max(24, min(width, 136)-nodeW-carW-resW-29)
-	totalW := clampWidth(2+nodeW+2+carW+2+resW+2+8+2+7+2+ansW, 60, width)
+	const fixedW = 2 + 8 + 7 + 5*2 // icon(2) + RCODE(8) + TIME(7) + 5 gaps
+	nodeW, carW, resW := 22, 14, 15
+	minAnsW := 36
+	if compact {
+		nodeW, carW, resW = 16, 10, 14
+		minAnsW = 24
+	} else {
+		extra := max(0, width-(fixedW+nodeW+carW+resW+minAnsW))
+		growCol(&carW, maxCar, 46, &extra)
+		growCol(&nodeW, maxNode, 46, &extra)
+		growCol(&resW, maxRes, 32, &extra)
+	}
+	ansW := max(24, width-(fixedW+nodeW+carW+resW))
+	totalW := clampWidth(fixedW+nodeW+carW+resW+ansW, 60, width)
+	contIndent := strings.Repeat(" ", fixedW+nodeW+carW+resW)
 
 	writeRule(b, c, totalW)
 	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s\n",
@@ -866,14 +1003,15 @@ func renderDNSTable(b *strings.Builder, rs *gping.RunState, c styler, width int)
 		for _, a := range d.Answers {
 			val := a.Value
 			if _, err := netip.ParseAddr(strings.TrimSpace(val)); err == nil {
-				val = formatIPWithMeta(rs, val, true, 40)
+				val = formatIPWithMeta(rs, val, ansW < 72, max(44, ansW-18))
 			}
 			ansParts = append(ansParts, fmt.Sprintf("%s %s (ttl=%d)", a.Type, val, a.TTL))
 		}
-		ansTxt := strings.Join(ansParts, ", ")
-		if ansTxt == "" {
-			ansTxt = "— (0 answers)"
+		maxLines := 4
+		if rs.Verbose {
+			maxLines = 0
 		}
+		ansLines := wrapCommaItems(ansParts, ansW, maxLines)
 		fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s\n",
 			icon,
 			formatNodeCell(rs, id, nodeW, c),
@@ -881,20 +1019,19 @@ func renderDNSTable(b *strings.Builder, rs *gping.RunState, c styler, width int)
 			c.muted(resCol),
 			c.wrap(rcStyle, padRight(d.Rcode, 8)),
 			c.bold(c.rtt(&qms, padLeft(fmtMs(qms), 7))),
-			truncateWidth(ansTxt, ansW),
+			ansLines[0],
 		)
+		for _, cont := range ansLines[1:] {
+			fmt.Fprintf(b, "%s%s\n", contIndent, cont)
+		}
 	}
 	return totalW
 }
 
 func renderMTRTables(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
-	hostW := 42
-	if width < 100 {
-		hostW = 24
-	} else if width > 122 {
-		hostW = min(56, 42+(width-122)/2)
-	}
-	totalW := clampWidth(2+3+2+hostW+2+6+2+3+2+7+2+7+2+7+2+7+2+6, 60, width)
+	const fixedW = 2 + 3 + 6 + 3 + 7 + 7 + 7 + 7 + 6 + 8*2
+	hostW := max(24, width-fixedW)
+	totalW := clampWidth(fixedW+hostW, 60, width)
 	writeRule(b, c, totalW)
 
 	for idx, id := range rs.SortedNodeIDs() {
@@ -1003,13 +1140,14 @@ func renderSummaryFooter(b *strings.Builder, rs *gping.RunState, sum gping.Summa
 			}
 			return list[i].ip < list[j].ip
 		})
+		targetColW := max(64, (ruleW-12)/max(1, min(len(list), 2)))
 		var parts []string
 		for i, e := range list {
 			if i >= 4 {
 				parts = append(parts, fmt.Sprintf("+%d more", len(list)-i))
 				break
 			}
-			parts = append(parts, fmt.Sprintf("%s ×%d", formatIPWithMeta(rs, e.ip, false, 64), e.count))
+			parts = append(parts, fmt.Sprintf("%s ×%d", formatIPWithMeta(rs, e.ip, false, targetColW), e.count))
 		}
 		fmt.Fprintf(b, "%s  %s\n", c.header("targets"), strings.Join(parts, c.muted("  |  ")))
 	}
@@ -1274,18 +1412,76 @@ func RenderMarkdown(rs *gping.RunState) string {
 	return b.String()
 }
 
-// RenderNodesTable formats the node directory output for `gping nodes`.
-func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerMode, color bool) string {
+// RenderNodesTable formats the node directory output for `gping nodes`, expanding columns
+// across the available terminal width when optional width (> 0) is supplied.
+func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerMode, color bool, termWidth ...int) string {
 	c := styler{on: color}
 	var b strings.Builder
-	const totalW = 127
+	width := 127
+	if len(termWidth) > 0 && termWidth[0] > 0 {
+		width = termWidth[0]
+	}
+	nodeCarrierText := func(n gping.NodeInfo) string {
+		if len(n.Network.Carriers) > 0 {
+			cb := n.Network.Carriers[0]
+			if cb.ShortName != "" {
+				return cb.ShortName
+			}
+			if cb.DisplayName != "" {
+				return cb.DisplayName
+			}
+			if cb.Code != "" {
+				return cb.Code
+			}
+		}
+		if pc := gping.DerefString(n.Network.PrimaryCarrierCode); pc != "" {
+			return pc
+		}
+		if isp := gping.DerefString(n.Network.ISPName); isp != "" {
+			return isp
+		}
+		return "—"
+	}
+	nodeLocText := func(n gping.NodeInfo) string {
+		if rc := gping.DerefString(n.Location.RegionCode); rc != "" {
+			return rc
+		}
+		return gping.DerefString(n.Location.CountryCode)
+	}
+	maxName, maxLoc, maxCar, maxSp := 24, 10, 18, 12
+	for _, n := range nodes {
+		if w := runewidth.StringWidth(n.Name); w > maxName {
+			maxName = w
+		}
+		if w := runewidth.StringWidth(nodeLocText(n)); w > maxLoc {
+			maxLoc = w
+		}
+		if w := runewidth.StringWidth(nodeCarrierText(n)); w > maxCar {
+			maxCar = w
+		}
+		if spName, _, ok := gping.CleanNodeSponsor(n.Sponsor); ok {
+			if w := runewidth.StringWidth(spName); w > maxSp {
+				maxSp = w
+			}
+		}
+	}
+	const fixedW = 26 + 7 + 10 + 10 + 7*2 // ID + STACK + SCOPE + STATE + 7 gaps
+	nameW, locW, carW, spW := 24, 10, 18, 16
+	if width > fixedW+nameW+locW+carW+spW {
+		extra := width - (fixedW + nameW + locW + carW + spW)
+		growCol(&nameW, maxName, 64, &extra)
+		growCol(&carW, maxCar, 48, &extra)
+		growCol(&spW, maxSp, 36, &extra)
+		growCol(&locW, maxLoc, 18, &extra)
+	}
+	totalW := clampWidth(fixedW+nameW+locW+carW+spW, 80, max(width, fixedW+nameW+locW+carW+spW))
 	writeRule(&b, c, totalW)
 	fmt.Fprintf(&b, "%s  %s  %s  %s  %s  %s  %s  %s\n",
 		c.header(padRight("ID", 26)),
-		c.header(padRight("NAME", 24)),
-		c.header(padRight("LOC", 10)),
-		c.header(padRight("CARRIER / ISP", 18)),
-		c.header(padRight("SPONSOR", 16)),
+		c.header(padRight("NAME", nameW)),
+		c.header(padRight("LOC", locW)),
+		c.header(padRight("CARRIER / ISP", carW)),
+		c.header(padRight("SPONSOR", spW)),
 		c.header(padRight("STACK", 7)),
 		c.header(padRight("SCOPE", 10)),
 		c.header("STATE"),
@@ -1311,30 +1507,8 @@ func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerM
 				uniqueSponsors = append(uniqueSponsors, sp)
 			}
 		}
-		loc := gping.DerefString(n.Location.CountryCode)
-		if rc := gping.DerefString(n.Location.RegionCode); rc != "" {
-			loc = rc
-		}
-		car := ""
-		if len(n.Network.Carriers) > 0 {
-			cb := n.Network.Carriers[0]
-			if cb.ShortName != "" {
-				car = cb.ShortName
-			} else if cb.DisplayName != "" {
-				car = cb.DisplayName
-			} else {
-				car = cb.Code
-			}
-		}
-		if car == "" {
-			car = gping.DerefString(n.Network.PrimaryCarrierCode)
-		}
-		if car == "" {
-			car = gping.DerefString(n.Network.ISPName)
-		}
-		if car == "" {
-			car = "—"
-		}
+		loc := nodeLocText(n)
+		car := nodeCarrierText(n)
 		stack := ""
 		if n.Network.SupportsIPv4 {
 			stack += "v4"
@@ -1353,10 +1527,10 @@ func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerM
 		}
 		fmt.Fprintf(&b, "%s  %s  %s  %s  %s  %s  %s  %s\n",
 			c.muted(n.ID),
-			padRight(truncateWidth(n.Name, 24), 24),
-			padRight(truncateWidth(loc, 10), 10),
-			c.muted(padRight(truncateWidth(car, 18), 18)),
-			formatSponsorCell(n.Sponsor, 16, c),
+			padRight(truncateWidth(n.Name, nameW), nameW),
+			padRight(truncateWidth(loc, locW), locW),
+			c.muted(padRight(truncateWidth(car, carW), carW)),
+			formatSponsorCell(n.Sponsor, spW, c),
 			padRight(stack, 7),
 			c.muted(padRight(n.Scope, 10)),
 			state,
@@ -1436,8 +1610,10 @@ func formatIPWithMeta(rs *gping.RunState, ip string, compact bool, maxColW int) 
 	}
 	if org := gping.DerefString(meta.Org); org != "" {
 		orgCap := 18
-		if maxColW >= 48 {
-			orgCap = 24
+		if maxColW >= 80 {
+			orgCap = maxColW - 26
+		} else if maxColW >= 48 {
+			orgCap = max(24, maxColW-24)
 		}
 		parts = append(parts, truncateWidth(org, orgCap))
 	}
