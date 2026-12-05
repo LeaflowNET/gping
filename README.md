@@ -180,11 +180,32 @@ gping --project <project-id> --private 10.0.0.1
 
 In CI, pass an IAM scoped token via `LEAFLOW_TOKEN` (or `--token`). Pass `--anon` to force anonymous mode even when logged in. Override the API endpoint with `--api` or `GPING_API_URL`.
 
+## Self-Update
+
+Check for or install the latest verified GitHub release (verifies SHA-256 against `checksums.txt` before atomically replacing the binary, matching `leaflow update`):
+
+```sh
+gping update --check           # Check whether a newer release is available
+gping update                   # Download, verify, and atomically replace gping
+gping update --version v0.3.2  # Install a specific release tag
+gping update --json            # Machine-readable status output
+```
+
+Aliases `upgrade` and `self-update` are also accepted. Running via a symlink (`gmtr update`, `ghttp update`) resolves and replaces the underlying `gping` binary while keeping all sibling links intact.
+
 ## Exit Codes
 
-- `0` — All dispatched nodes succeeded
-- `1` — Partial failure, packet loss, timeout, or cancellation
-- `2` — Usage / configuration / client error
+Exit codes follow the [`leaflow`](https://github.com/LeaflowNET/leaflow) CLI contract. Errors are always written to `stderr` (`{"error": ...}` when `--json` is set):
+
+- `0` — Success (all dispatched nodes succeeded)
+- `1` — Partial probe failure, timeout, or general runtime error
+- `2` — Usage error (unknown flag, missing target, invalid combination, extra argument)
+- `3` — Authentication required or missing/invalid credentials / project
+- `4` — Permission denied (forbidden target/project or read-only binary directory)
+- `5` — Resource not found
+- `6` — Request validation failure
+- `7` — Service-side API error (rate limit, 5xx)
+- `130` — Interrupted (`SIGINT` / `SIGTERM`)
 
 ## Uninstall
 

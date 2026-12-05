@@ -138,9 +138,9 @@ func buildUninstallPlan(argv0, explicitBinary string, extraDirs []string, cf com
 	}, nil
 }
 
-func runUninstall(ctx context.Context, argv0 string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	fs := pflag.NewFlagSet("gping uninstall", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
+func runUninstall(ctx context.Context, binName, argv0 string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	cmdPath := commandDisplay(binName, "uninstall")
+	fs := pflag.NewFlagSet(cmdPath, pflag.ContinueOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
 
@@ -152,8 +152,14 @@ func runUninstall(ctx context.Context, argv0 string, args []string, stdin io.Rea
 	fs.BoolVar(&purgeConfig, "purge-config", false, "Also delete shared config.yaml and empty ~/.config/leaflow dir (implies --purge-auth)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Show what would be removed without deleting anything")
 	fs.BoolVarP(&assumeYes, "yes", "y", false, "Skip interactive confirmation prompt")
-	if err := fs.Parse(args); err != nil {
-		return ExitUsage
+	usage := func(w io.Writer) {
+		printSubcommandUsage(w, cmdPath, "Remove the gping binary and its multi-call symlinks.", fs)
+	}
+	if ok, code := parseFlags(fs, args, args, cmdPath, usage, stdout, stderr); !ok {
+		return code
+	}
+	if ok, code := rejectExtraArgs(fs.Args(), args, 0, cmdPath, stderr); !ok {
+		return code
 	}
 	if purgeAll {
 		purgeAuth = true
@@ -162,8 +168,7 @@ func runUninstall(ctx context.Context, argv0 string, args []string, stdin io.Rea
 
 	plan, err := buildUninstallPlan(argv0, "", dirs, cf, purgeAuth, purgeConfig)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, false, err)
 	}
 	return executeGpingUninstall(ctx, plan, cf, dryRun, assumeYes, stdin, stdout, stderr)
 }
@@ -196,8 +201,7 @@ func executeGpingUninstall(ctx context.Context, plan *uninstallPlan, cf commonFl
 		}
 		if !isInteractive {
 			if plan.PurgeAuth || plan.PurgeConfig {
-				fmt.Fprintln(stderr, "error: refusing to purge shared leaflow credentials/config on non-interactive stdin without --yes")
-				return ExitUsage
+				return reportUsage(stderr, false, "refusing to purge shared leaflow credentials/config on non-interactive stdin", "pass --yes to confirm")
 			}
 		} else {
 			fmt.Fprintf(stdout, "Will remove %s and %d symlink(s).\n", plan.RealBinary, len(plan.Symlinks))

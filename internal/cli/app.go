@@ -26,12 +26,6 @@ import (
 	"golang.org/x/term"
 )
 
-const (
-	ExitOK      = 0
-	ExitPartial = 1
-	ExitUsage   = 2
-)
-
 var multiCallAliases = []string{"gping", "ghttp", "gmtr", "gtcp", "gdns"}
 
 // ResolveInvocation inspects argv[0] and argv[1] to pick the action and remaining args.
@@ -61,8 +55,11 @@ func ResolveInvocation(argv []string) (binName, action string, rest []string) {
 	}
 	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		switch strings.ToLower(rest[0]) {
-		case "ping", "http", "mtr", "tcp", "dns", "login", "logout", "whoami", "nodes", "install-links", "uninstall", "version", "help":
+		case "ping", "http", "mtr", "tcp", "dns", "login", "logout", "whoami", "nodes", "install-links", "uninstall", "update", "version", "help":
 			action = strings.ToLower(rest[0])
+			rest = rest[1:]
+		case "upgrade", "self-update":
+			action = "update"
 			rest = rest[1:]
 		}
 	}
@@ -91,7 +88,7 @@ func bindCommonFlags(fs *pflag.FlagSet, cf *commonFlags) {
 	fs.BoolVar(&cf.allowInsecureHTTP, "allow-insecure-http", false, "Allow sending Bearer tokens over non-loopback plaintext http:// URLs")
 }
 
-// Main runs the gping multi-call CLI and returns the POSIX exit code (0/1/2).
+// Main runs the gping multi-call CLI and returns the leaflow-compatible exit code.
 func Main(argv []string, version string, stdin io.Reader, stdout, stderr io.Writer) int {
 	binName, action, rest := ResolveInvocation(argv)
 	if version == "" {
@@ -109,22 +106,23 @@ func Main(argv []string, version string, stdin io.Reader, stdout, stderr io.Writ
 		fmt.Fprintf(stdout, "%s %s (Leaflow Ping multi-call CLI: gping, ghttp, gmtr, gtcp, gdns)\n", binName, version)
 		return ExitOK
 	case "login":
-		return runLogin(ctx, rest, version, stdout, stderr)
+		return runLogin(ctx, binName, rest, version, stdout, stderr)
 	case "logout":
-		return runLogout(ctx, rest, stdout, stderr)
+		return runLogout(ctx, binName, rest, stdout, stderr)
 	case "whoami":
-		return runWhoami(ctx, rest, stdout, stderr)
+		return runWhoami(ctx, binName, rest, stdout, stderr)
 	case "nodes":
-		return runNodes(ctx, rest, version, stdout, stderr)
+		return runNodes(ctx, binName, rest, version, stdout, stderr)
+	case "update":
+		return runUpdate(ctx, binName, rest, version, stdout, stderr)
 	case "install-links":
-		return runInstallLinks(argv[0], rest, stdout, stderr)
+		return runInstallLinks(binName, argv[0], rest, stdout, stderr)
 	case "uninstall":
-		return runUninstall(ctx, argv[0], rest, stdin, stdout, stderr)
+		return runUninstall(ctx, binName, argv[0], rest, stdin, stdout, stderr)
 	case "ping", "http", "mtr", "tcp", "dns":
 		return runProbe(ctx, binName, action, rest, version, stdin, stdout, stderr)
 	default:
-		printRootUsage(stderr, binName, version)
-		return ExitUsage
+		return reportUsage(stderr, hasJSONFlag(rest), fmt.Sprintf("unknown command %q", action), fmt.Sprintf("run '%s help' for usage", binName))
 	}
 }
 
@@ -370,15 +368,12 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 	fs.BoolVar(&httpSlow, "slow", false, "Stagger HTTP node dispatch to avoid triggering target WAF/rate limits (HTTP only)")
 	fs.IntVar(&maxRedirects, "max-redirects", 5, "Maximum HTTP redirects to follow (0..10; 0 disables)")
 
-	var showHelp bool
-	fs.BoolVarP(&showHelp, "help", "h", false, "Show help")
-
-	if err := fs.Parse(normalizeWaitArgsForFlags(args, fs)); err != nil {
-		return ExitUsage
+	cmdPath := commandDisplay(binName, probeType)
+	usage := func(w io.Writer) {
+		printProbeUsage(w, cmdPath, probeType, fs)
 	}
-	if showHelp {
-		printProbeUsage(stdout, binName, probeType, fs)
-		return ExitOK
+	if ok, code := parseFlags(fs, args, normalizeWaitArgsForFlags(args, fs), cmdPath, usage, stdout, stderr); !ok {
+		return code
 	}
 
 	pos := fs.Args()
@@ -398,40 +393,40 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		}
 	}
 	if len(pos) == 0 {
-		fmt.Fprintf(stderr, "error: missing target (example: %s 1.1.1.1)\n", binName)
-		printProbeUsage(stderr, binName, probeType, fs)
-		return ExitUsage
+		return reportUsage(stderr, asJSON, "missing target", fmt.Sprintf("example: %s (run '%s --help' for usage)", probeExample(cmdPath, probeType), cmdPath))
+	}
+	maxPos := 1
+	if probeType == gping.ProbeDNS {
+		maxPos = 2
+	}
+	if ok, code := rejectExtraArgs(pos, args, maxPos, cmdPath, stderr); !ok {
+		return code
 	}
 	target := strings.TrimSpace(pos[0])
 
 	if ipv4Only && ipv6Only {
-		fmt.Fprintln(stderr, "error: -4 and -6 cannot be combined")
-		return ExitUsage
+		return reportUsage(stderr, asJSON, "-4 and -6 cannot be combined", fmt.Sprintf("pass only one of -4 or -6 (run '%s --help' for usage)", cmdPath))
 	}
 	if probeType == gping.ProbePing && (continuous || (fs.Changed("count") && count == 0)) {
 		probeType = gping.ProbeContinuousPing
 	}
 	if httpSlow && probeType != gping.ProbeHTTP {
-		fmt.Fprintln(stderr, "error: --slow is only supported for http probes (use ghttp --slow)")
-		return ExitUsage
+		return reportUsage(stderr, asJSON, "--slow is only supported for http probes", "use 'ghttp --slow <url>'")
 	}
 	waitChanged := fs.Changed("wait")
 	if waitChanged {
 		if waitSec < 0 || waitSec > 30 {
-			fmt.Fprintln(stderr, "error: --wait must be between 0 and 30 seconds")
-			return ExitUsage
+			return reportUsage(stderr, asJSON, "--wait must be between 0 and 30 seconds", "")
 		}
 		if probeType == gping.ProbeContinuousPing && waitSec > 0 {
-			fmt.Fprintln(stderr, "error: --wait cannot be used with continuous_ping")
-			return ExitUsage
+			return reportUsage(stderr, asJSON, "--wait cannot be used with continuous_ping", "")
 		}
 	}
 
 	requireProject := allowPrivate || saveRun || len(scopes) > 0
 	client, _, _, err := buildClient(cf, requireProject, version)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, asJSON, err)
 	}
 
 	opts := &gping.DispatchOptions{}
@@ -543,8 +538,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		for _, rawH := range customHeaders {
 			k, v, ok := strings.Cut(rawH, ":")
 			if !ok || strings.TrimSpace(k) == "" {
-				fmt.Fprintf(stderr, "error: invalid -H header %q (expected 'Name: Value')\n", rawH)
-				return ExitUsage
+				return reportUsage(stderr, asJSON, fmt.Sprintf("invalid -H header %q", rawH), "expected format 'Name: Value'")
 			}
 			opts.CustomHeaders = append(opts.CustomHeaders, gping.HTTPHeader{
 				Name:  strings.TrimSpace(k),
@@ -557,15 +551,13 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 	cleanedNodeIDs := cleanUpper(nodeIDs, false)
 	if probeType == gping.ProbeMTR {
 		if len(cleanedNodeIDs) > 1 && client.Mode != gping.CallerCommercial {
-			fmt.Fprintln(stderr, "error: mtr supports only 1 probe node at a time (--node <id>)")
-			return ExitUsage
+			return reportUsage(stderr, asJSON, "mtr supports only 1 probe node at a time", "pass a single --node <id>")
 		}
 		if len(cleanedNodeIDs) == 0 {
 			outIsTTY, _, _ := detectTTY(stdout, cf.noColor)
 			errIsTTY, _, _ := detectTTY(stderr, cf.noColor)
 			if !isInteractiveReader(stdin) || (!outIsTTY && !errIsTTY) {
-				fmt.Fprintln(stderr, "error: mtr requires selecting a specific probe node via --node <id> (auto-assignment is disabled; run 'gping nodes --probe mtr' to list available nodes)")
-				return ExitUsage
+				return reportUsage(stderr, asJSON, "mtr requires selecting a specific probe node via --node <id> (auto-assignment is disabled)", "run 'gping nodes --probe mtr' to list available nodes")
 			}
 			listCtx, listCancel := context.WithTimeout(ctx, 10*time.Second)
 			candidates, lErr := client.ListNodes(listCtx, gping.NodeFilter{
@@ -577,8 +569,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 			})
 			listCancel()
 			if lErr != nil {
-				fmt.Fprintf(stderr, "error: failed to list MTR nodes: %v\n", lErr)
-				return ExitUsage
+				return reportError(stderr, asJSON, fmt.Errorf("failed to list MTR nodes: %w", lErr))
 			}
 			cSet := toStringSet(cleanUpper(countries, true))
 			xSet := toStringSet(cleanUpper(excludes, true))
@@ -612,8 +603,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 			}
 			picked, pErr := promptSelectMTRNode(stdin, stderr, filtered)
 			if pErr != nil {
-				fmt.Fprintf(stderr, "error: %v\n", pErr)
-				return ExitUsage
+				return reportUsage(stderr, asJSON, pErr.Error(), "")
 			}
 			cleanedNodeIDs = []string{picked.ID}
 			maxNodes = 1
@@ -680,8 +670,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		effectiveMode = "wait"
 	}
 	if effectiveMode != "live" && effectiveMode != "stream" && effectiveMode != "wait" {
-		fmt.Fprintf(stderr, "error: invalid --mode %q (expected auto, live, or stream)\n", modeStr)
-		return ExitUsage
+		return reportUsage(stderr, asJSON, fmt.Sprintf("invalid --mode %q", modeStr), "expected auto, live, or stream")
 	}
 
 	rs := gping.NewRunState(probeType, target, client.Mode, client.ProjectID, sortBy, verbose)
@@ -736,11 +725,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 			case out := <-doneCh:
 				if out.err != nil {
 					live.End("")
-					if errors.Is(out.err, context.Canceled) {
-						return ExitPartial
-					}
-					fmt.Fprintf(stderr, "error: %v\n", out.err)
-					return ExitUsage
+					return reportError(stderr, asJSON, out.err)
 				}
 				w := live.Width()
 				stateMu.Lock()
@@ -765,11 +750,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 
 	res, err := client.Run(ctx, payload, runOpts...)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return ExitPartial
-		}
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, asJSON, err)
 	}
 
 	stateMu.Lock()
@@ -831,9 +812,9 @@ func exitCodeFor(res *gping.RunResult) int {
 	return ExitPartial
 }
 
-func runLogin(ctx context.Context, args []string, version string, stdout, stderr io.Writer) int {
-	fs := pflag.NewFlagSet("gping login", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
+func runLogin(ctx context.Context, binName string, args []string, version string, stdout, stderr io.Writer) int {
+	cmdPath := commandDisplay(binName, "login")
+	fs := pflag.NewFlagSet(cmdPath, pflag.ContinueOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
 	var useDevice, noBrowser bool
@@ -841,26 +822,29 @@ func runLogin(ctx context.Context, args []string, version string, stdout, stderr
 	fs.BoolVar(&useDevice, "device", false, "Use OAuth 2.0 Device Authorization Grant (headless / SSH)")
 	fs.BoolVar(&noBrowser, "no-browser", false, "Print sign-in URL without opening the browser")
 	fs.StringVar(&storeMode, "credential-store", "", "Credential store mode: auto|keychain|file")
-	if err := fs.Parse(args); err != nil {
-		return ExitUsage
+	usage := func(w io.Writer) {
+		printSubcommandUsage(w, cmdPath, "Sign in via Leaflow OIDC (shared with leaflow CLI).", fs)
+	}
+	if ok, code := parseFlags(fs, args, args, cmdPath, usage, stdout, stderr); !ok {
+		return code
+	}
+	if ok, code := rejectExtraArgs(fs.Args(), args, 0, cmdPath, stderr); !ok {
+		return code
 	}
 	cfg, err := auth.LoadConfig(cf.configPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, false, err)
 	}
 	if storeMode != "" {
 		if _, pErr := auth.ParseStorageMode(storeMode); pErr != nil {
-			fmt.Fprintf(stderr, "error: %v\n", pErr)
-			return ExitUsage
+			return reportUsage(stderr, false, pErr.Error(), "expected auto, keychain, or file")
 		}
 		cfg.CredentialStore = storeMode
 		_ = cfg.Save()
 	}
 	mgr, err := auth.NewManager(cfg, cf.ctxName, cf.projectID, &http.Client{Timeout: 30 * time.Second})
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, false, err)
 	}
 	mgr.AllowInsecureHTTP = cf.allowInsecureHTTP
 	_ = version
@@ -882,8 +866,7 @@ func runLogin(ctx context.Context, args []string, version string, stdout, stderr
 		})
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, false, err)
 	}
 	sessionKind := "session"
 	if creds.Offline {
@@ -894,52 +877,59 @@ func runLogin(ctx context.Context, args []string, version string, stdout, stderr
 	return ExitOK
 }
 
-func runLogout(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := pflag.NewFlagSet("gping logout", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
+func runLogout(ctx context.Context, binName string, args []string, stdout, stderr io.Writer) int {
+	cmdPath := commandDisplay(binName, "logout")
+	fs := pflag.NewFlagSet(cmdPath, pflag.ContinueOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
-	if err := fs.Parse(args); err != nil {
-		return ExitUsage
+	usage := func(w io.Writer) {
+		printSubcommandUsage(w, cmdPath, "Revoke and clear shared Leaflow credentials.", fs)
+	}
+	if ok, code := parseFlags(fs, args, args, cmdPath, usage, stdout, stderr); !ok {
+		return code
+	}
+	if ok, code := rejectExtraArgs(fs.Args(), args, 0, cmdPath, stderr); !ok {
+		return code
 	}
 	cfg, err := auth.LoadConfig(cf.configPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, false, err)
 	}
 	mgr, err := auth.NewManager(cfg, cf.ctxName, cf.projectID, nil)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, false, err)
 	}
 	mgr.AllowInsecureHTTP = cf.allowInsecureHTTP
 	if err := mgr.Logout(ctx); err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, false, err)
 	}
 	fmt.Fprintf(stdout, "Logged out of context %q (shared with leaflow CLI).\n", mgr.ContextName())
 	return ExitOK
 }
 
-func runWhoami(_ context.Context, args []string, stdout, stderr io.Writer) int {
-	fs := pflag.NewFlagSet("gping whoami", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
+func runWhoami(_ context.Context, binName string, args []string, stdout, stderr io.Writer) int {
+	cmdPath := commandDisplay(binName, "whoami")
+	fs := pflag.NewFlagSet(cmdPath, pflag.ContinueOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
 	var asJSON bool
 	fs.BoolVar(&asJSON, "json", false, "Print status as JSON")
-	if err := fs.Parse(args); err != nil {
-		return ExitUsage
+	usage := func(w io.Writer) {
+		printSubcommandUsage(w, cmdPath, "Show active auth mode, account, and API endpoints.", fs)
+	}
+	if ok, code := parseFlags(fs, args, args, cmdPath, usage, stdout, stderr); !ok {
+		return code
+	}
+	if ok, code := rejectExtraArgs(fs.Args(), args, 0, cmdPath, stderr); !ok {
+		return code
 	}
 	cfg, err := auth.LoadConfig(cf.configPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, asJSON, err)
 	}
 	mgr, err := auth.NewManager(cfg, cf.ctxName, cf.projectID, nil)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, asJSON, err)
 	}
 	creds, loadErr := mgr.LoadSnapshot()
 	signedIn := loadErr == nil && creds != nil && (creds.AccountToken != "" || creds.RefreshToken != "")
@@ -989,9 +979,9 @@ func runWhoami(_ context.Context, args []string, stdout, stderr io.Writer) int {
 	return ExitOK
 }
 
-func runNodes(ctx context.Context, args []string, version string, stdout, stderr io.Writer) int {
-	fs := pflag.NewFlagSet("gping nodes", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
+func runNodes(ctx context.Context, binName string, args []string, version string, stdout, stderr io.Writer) int {
+	cmdPath := commandDisplay(binName, "nodes")
+	fs := pflag.NewFlagSet(cmdPath, pflag.ContinueOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
 	var country, region, continent, carrier, probeType string
@@ -1005,13 +995,18 @@ func runNodes(ctx context.Context, args []string, version string, stdout, stderr
 	fs.StringSliceVar(&scopes, "scope", nil, "Commercial scopes: official,contributed,project")
 	fs.BoolVar(&onlineOnly, "online", false, "Only show online nodes")
 	fs.BoolVar(&asJSON, "json", false, "Print JSON")
-	if err := fs.Parse(args); err != nil {
-		return ExitUsage
+	usage := func(w io.Writer) {
+		printSubcommandUsage(w, cmdPath, "List available probe nodes.", fs)
+	}
+	if ok, code := parseFlags(fs, args, args, cmdPath, usage, stdout, stderr); !ok {
+		return code
+	}
+	if ok, code := rejectExtraArgs(fs.Args(), args, 0, cmdPath, stderr); !ok {
+		return code
 	}
 	cl, _, _, err := buildClient(cf, len(scopes) > 0, version)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, asJSON, err)
 	}
 	nodes, err := cl.ListNodes(ctx, gping.NodeFilter{
 		Scopes:        scopes,
@@ -1024,8 +1019,7 @@ func runNodes(ctx context.Context, args []string, version string, stdout, stderr
 		Limit:         200,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, asJSON, err)
 	}
 	if asJSON {
 		enc := json.NewEncoder(stdout)
@@ -1038,15 +1032,21 @@ func runNodes(ctx context.Context, args []string, version string, stdout, stderr
 	return ExitOK
 }
 
-func runInstallLinks(argv0 string, args []string, stdout, stderr io.Writer) int {
-	fs := pflag.NewFlagSet("gping install-links", pflag.ContinueOnError)
-	fs.SetOutput(stderr)
+func runInstallLinks(binName, argv0 string, args []string, stdout, stderr io.Writer) int {
+	cmdPath := commandDisplay(binName, "install-links")
+	fs := pflag.NewFlagSet(cmdPath, pflag.ContinueOnError)
 	var dir string
 	var force bool
 	fs.StringVar(&dir, "dir", "", "Directory to place symlinks (default: same directory as gping binary)")
 	fs.BoolVar(&force, "force", false, "Overwrite existing unrelated files or symlinks")
-	if err := fs.Parse(args); err != nil {
-		return ExitUsage
+	usage := func(w io.Writer) {
+		printSubcommandUsage(w, cmdPath, "Create ghttp, gmtr, gtcp, and gdns symlinks pointing to gping.", fs)
+	}
+	if ok, code := parseFlags(fs, args, args, cmdPath, usage, stdout, stderr); !ok {
+		return code
+	}
+	if ok, code := rejectExtraArgs(fs.Args(), args, 0, cmdPath, stderr); !ok {
+		return code
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -1054,8 +1054,7 @@ func runInstallLinks(argv0 string, args []string, stdout, stderr io.Writer) int 
 	}
 	exe, err = filepath.Abs(exe)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: resolve executable: %v\n", err)
-		return ExitUsage
+		return reportError(stderr, false, fmt.Errorf("resolve executable: %w", err))
 	}
 	// Resolve symlinks first so running `ghttp install-links` on macOS never deletes
 	// the real `gping` binary and creates a circular `gping -> ghttp -> gping` loop.
@@ -1281,9 +1280,13 @@ Subcommands:
   login [--device]                       Sign in via Leaflow OIDC (shared with leaflow CLI)
   logout                                 Revoke & clear shared credentials
   whoami                                 Show active auth mode, account, and endpoints
+  update [--check] [--version <tag>]     Self-update to the latest verified release (aliases: upgrade, self-update)
   install-links [--dir <path>] [--force] Create ghttp/gmtr/gtcp/gdns symlinks
   uninstall [--purge] [--dry-run]        Remove gping binary and multi-call symlinks (--purge also clears shared login & config.yaml)
   version                                Print CLI version
+
+To update gping, run:
+  gping update
 
 Examples:
   gping 1.1.1.1 --country CN,HK --max-nodes 12
@@ -1300,8 +1303,28 @@ Examples:
 `, binName, version, binName, gping.InviteText, gping.InviteURL)
 }
 
-func printProbeUsage(w io.Writer, binName, probeType string, fs *pflag.FlagSet) {
-	fmt.Fprintf(w, "Usage: %s [%s] <target> [flags]\n\nFlags:\n", binName, probeType)
+func probeExample(cmdPath, probeType string) string {
+	switch probeType {
+	case gping.ProbeHTTP:
+		return cmdPath + " https://example.com"
+	case gping.ProbeMTR:
+		return cmdPath + " 1.1.1.1 --node <id>"
+	case gping.ProbeTCP:
+		return cmdPath + " 1.1.1.1:443"
+	case gping.ProbeDNS:
+		return cmdPath + " example.com AAAA"
+	default:
+		return cmdPath + " 1.1.1.1"
+	}
+}
+
+func printProbeUsage(w io.Writer, cmdPath, probeType string, fs *pflag.FlagSet) {
+	if probeType == gping.ProbeDNS {
+		fmt.Fprintf(w, "Usage: %s [@resolver] <domain> [type] [flags]\n\nFlags:\n", cmdPath)
+	} else {
+		fmt.Fprintf(w, "Usage: %s <target> [flags]\n\nFlags:\n", cmdPath)
+	}
 	fs.SetOutput(w)
 	fs.PrintDefaults()
+	fmt.Fprintf(w, "\nSubcommands: nodes, login, logout, whoami, update, install-links, uninstall, version, help\nRun '%s help' for full overview and examples.\n", strings.Fields(cmdPath)[0])
 }
