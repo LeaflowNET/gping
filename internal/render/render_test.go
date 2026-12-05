@@ -137,3 +137,82 @@ func TestLiveRendererCursorAndConcurrency(t *testing.T) {
 		t.Fatalf("expected cursor hide and final restore in %q", buf.String())
 	}
 }
+
+func TestSponsorOSC8LinksStripANSIAndMarkdown(t *testing.T) {
+	// 1. StripANSI removes both ST-terminated and BEL-terminated OSC-8 links plus CSI codes.
+	stLink := "\x1b]8;;https://leaflow.net\x1b\\\x1b[38;5;45;4mLeaflow\x1b[0m\x1b]8;;\x1b\\"
+	if got := StripANSI(stLink); got != "Leaflow" {
+		t.Fatalf("StripANSI(ST OSC-8) = %q, want Leaflow", got)
+	}
+	belLink := "\x1b]8;;https://leaflow.net\x07Leaflow\x1b]8;;\x07"
+	if got := StripANSI(belLink); got != "Leaflow" {
+		t.Fatalf("StripANSI(BEL OSC-8) = %q, want Leaflow", got)
+	}
+
+	// 2. RenderFrame shows clickable OSC-8 sponsor link, deduped footer, and preserves SLOW badge on HTTP.
+	spURL := "https://leaflow.net"
+	badURL := "javascript:alert(1)"
+	cc := "CN"
+	ip := "93.184.216.34"
+	ms := 42.5
+	rs := gping.NewRunState(gping.ProbeHTTP, "https://example.com", gping.CallerAnonymous, "", "rtt", false)
+	rs.RequestOptions = &gping.DispatchOptions{HTTPPacing: gping.HTTPPacingSlow}
+	dir := map[string]gping.NodeInfo{
+		"n1": {
+			ID: "n1", Name: "cn-guangzhou",
+			Location: gping.NodeLocation{CountryCode: &cc},
+			Sponsor:  &gping.NodeSponsor{Name: "Leaflow", URL: &spURL},
+			Online:   true, Schedulable: true,
+		},
+		"n2": {
+			ID: "n2", Name: "cn-shanghai",
+			Location: gping.NodeLocation{CountryCode: &cc},
+			Sponsor:  &gping.NodeSponsor{Name: "BadScheme\x1b[31m", URL: &badURL},
+			Online:   true, Schedulable: true,
+		},
+	}
+	rs.AttachDispatch(&gping.Dispatch{ID: "d-http", ProbeType: gping.ProbeHTTP, Target: "https://example.com", NodeIDs: []string{"n1", "n2"}}, dir)
+	rs.ApplySample(gping.NodeSample{
+		NodeID: "n1", Sequence: 1, Terminal: true, Succeeded: true,
+		HTTP: &gping.HTTPSample{ResolvedIP: &ip, Protocol: "HTTP/2.0", StatusCode: 200, TotalMs: &ms, TtfbMs: &ms},
+	})
+	colorFrame := RenderFrame(rs, true, 128)
+	if !strings.Contains(colorFrame, "\x1b]8;;https://leaflow.net\x1b\\") {
+		t.Fatalf("expected OSC-8 hyperlink for Leaflow in color frame:\n%q", colorFrame)
+	}
+	if strings.Contains(colorFrame, "javascript:") {
+		t.Fatalf("unsafe javascript: URL leaked into frame")
+	}
+	plain := StripANSI(colorFrame)
+	for _, want := range []string{"SLOW", "SPONSOR", "Leaflow", "queued", "https://leaflow.net", "pacing=slow"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q in plain HTTP slow frame:\n%s", want, plain)
+		}
+	}
+	for _, spin := range "░⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒" {
+		if strings.ContainsRune(plain, spin) {
+			t.Fatalf("forbidden spinner/stipple glyph %q found in frame", spin)
+		}
+	}
+
+	// 3. Plain (no-color) frame omits OSC-8 escapes but retains full sponsor URL in footer.
+	noColor := RenderFrame(rs, false, 128)
+	if strings.Contains(noColor, "\x1b]") {
+		t.Fatalf("unexpected OSC escape in no-color output")
+	}
+	if !strings.Contains(noColor, "Leaflow (https://leaflow.net)") {
+		t.Fatalf("expected plain sponsor attribution with URL:\n%s", noColor)
+	}
+
+	// 4. Markdown includes escaped [Leaflow](https://leaflow.net) link and slow marker.
+	md := RenderMarkdown(rs)
+	if !strings.Contains(md, "(slow)") || !strings.Contains(md, "[Leaflow](https://leaflow.net)") || strings.Contains(md, "javascript:") {
+		t.Fatalf("unexpected markdown output:\n%s", md)
+	}
+
+	// 5. RenderNodesTable shows SPONSOR column & OSC-8 link.
+	nodesOut := RenderNodesTable([]gping.NodeInfo{dir["n1"], dir["n2"]}, gping.DefaultPublicAPI, gping.CallerAnonymous, true)
+	if !strings.Contains(nodesOut, "\x1b]8;;https://leaflow.net\x1b\\") || !strings.Contains(StripANSI(nodesOut), "SPONSOR") {
+		t.Fatalf("unexpected nodes table:\n%s", StripANSI(nodesOut))
+	}
+}

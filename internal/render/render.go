@@ -181,6 +181,10 @@ func RenderFrame(rs *gping.RunState, color bool, width int) string {
 		modeTag = "project:" + gping.ShortID(rs.ProjectID)
 	}
 	elapsed := formatElapsed(rs.Elapsed())
+	slowTag := ""
+	if rs.IsSlowHTTP() {
+		slowTag = "  " + c.bold(c.wrap(ansiAmber, "SLOW"))
+	}
 	joinedTag := ""
 	if rs.Dispatch != nil && rs.Dispatch.Joined {
 		joinedTag = "  " + c.wrap(ansiCyan, "⚡ joined")
@@ -189,11 +193,12 @@ func RenderFrame(rs *gping.RunState, color bool, width int) string {
 	if rs.Dispatch != nil && rs.Dispatch.Saved {
 		savedTag = "  " + c.wrap(ansiViolet, "● saved")
 	}
-	fmt.Fprintf(&b, "%s  %s  %s  %s%s%s\n",
+	fmt.Fprintf(&b, "%s  %s  %s  %s%s%s%s\n",
 		c.bold(c.wrap(ansiCyan, "ping.je")),
 		c.bold(c.wrap(ansiBlue, cmdTag)),
 		c.bold(target),
 		c.muted("· "+modeTag+" · "+elapsed),
+		slowTag,
 		joinedTag,
 		savedTag,
 	)
@@ -362,7 +367,7 @@ func renderPingTable(b *strings.Builder, rs *gping.RunState, c styler, width int
 	writeRule(b, c, totalW)
 
 	for _, id := range rs.SortedNodeIDs() {
-		car := c.muted(padRight(truncateWidth(rs.CarrierLabel(id), carW), carW))
+		car := formatCarrierCell(rs, id, carW, c)
 		sm, ok := rs.Samples[id]
 		if !ok {
 			if rs.Done {
@@ -518,7 +523,7 @@ func renderContinuousPingTable(b *strings.Builder, rs *gping.RunState, c styler,
 	writeRule(b, c, totalW)
 
 	for _, id := range rs.SortedNodeIDs() {
-		car := c.muted(padRight(truncateWidth(rs.CarrierLabel(id), carW), carW))
+		car := formatCarrierCell(rs, id, carW, c)
 		sm, ok := rs.Samples[id]
 		if !ok {
 			fmt.Fprintf(b, "%s %s  %s  %s\n",
@@ -581,6 +586,8 @@ func renderContinuousPingTable(b *strings.Builder, rs *gping.RunState, c styler,
 
 func renderHTTPTable(b *strings.Builder, rs *gping.RunState, c styler, width int) int {
 	compact := width < 112
+	showSponsor := len(rs.UniqueSponsors()) > 0 && width >= 108
+	spW := 12
 	nodeW, ipW, wfW := 22, 28, 16
 	if compact {
 		nodeW, ipW, wfW = 16, 18, 10
@@ -590,26 +597,54 @@ func renderHTTPTable(b *strings.Builder, rs *gping.RunState, c styler, width int
 		nodeW += (extra * 3) / 10
 		wfW += extra - extra/2 - (extra*3)/10
 	}
-	totalW := clampWidth(2+nodeW+2+4+2+5+2+ipW+2+6+2+6+2+6+2+7+2+7+2+wfW, 60, width)
+	if showSponsor && !compact && ipW > 22 {
+		ipW -= 4
+		wfW = max(12, wfW-2)
+	}
+	rawW := 2 + nodeW + 2 + 4 + 2 + 5 + 2 + ipW + 2 + 6 + 2 + 6 + 2 + 6 + 2 + 7 + 2 + 7 + 2 + wfW
+	if showSponsor {
+		rawW += 2 + spW
+	}
+	totalW := clampWidth(rawW, 60, width)
 	maxTotal := maxObservedRTT(rs)
 
 	writeRule(b, c, totalW)
-	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s  %s  %s\n",
-		c.header(padRight("NODE", nodeW)),
-		c.header(padLeft("CODE", 4)),
-		c.header(padRight("PROTO", 5)),
-		c.header(padRight("RESOLVED IP / GEO", ipW)),
-		c.header(padLeft("DNS", 6)),
-		c.header(padLeft("TCP", 6)),
-		c.header(padLeft("TLS", 6)),
-		c.header(padLeft("TTFB", 7)),
-		c.header(padLeft("TOTAL", 7)),
-		c.header(padRight("WATERFALL", wfW)),
-	)
+	if showSponsor {
+		fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s  %s  %s  %s\n",
+			c.header(padRight("NODE", nodeW)),
+			c.header(padRight("SPONSOR", spW)),
+			c.header(padLeft("CODE", 4)),
+			c.header(padRight("PROTO", 5)),
+			c.header(padRight("RESOLVED IP / GEO", ipW)),
+			c.header(padLeft("DNS", 6)),
+			c.header(padLeft("TCP", 6)),
+			c.header(padLeft("TLS", 6)),
+			c.header(padLeft("TTFB", 7)),
+			c.header(padLeft("TOTAL", 7)),
+			c.header(padRight("WATERFALL", wfW)),
+		)
+	} else {
+		fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s  %s  %s\n",
+			c.header(padRight("NODE", nodeW)),
+			c.header(padLeft("CODE", 4)),
+			c.header(padRight("PROTO", 5)),
+			c.header(padRight("RESOLVED IP / GEO", ipW)),
+			c.header(padLeft("DNS", 6)),
+			c.header(padLeft("TCP", 6)),
+			c.header(padLeft("TLS", 6)),
+			c.header(padLeft("TTFB", 7)),
+			c.header(padLeft("TOTAL", 7)),
+			c.header(padRight("WATERFALL", wfW)),
+		)
+	}
 	writeRule(b, c, totalW)
 
 	var firstTLS *gping.HTTPTLSInfo
 	for _, id := range rs.SortedNodeIDs() {
+		spCol := ""
+		if showSponsor {
+			spCol = "  " + formatSponsorCell(rs.Nodes[id].Sponsor, spW, c)
+		}
 		sm, ok := rs.Samples[id]
 		if !ok {
 			if rs.Done {
@@ -617,25 +652,32 @@ func renderHTTPTable(b *strings.Builder, rs *gping.RunState, c styler, width int
 				if rs.Cancelled {
 					tag = c.wrap(ansiAmber, padLeft("STOP", 4))
 				}
-				fmt.Fprintf(b, "%s %s  %s  %s\n",
+				fmt.Fprintf(b, "%s %s%s  %s  %s\n",
 					pendingIcon(rs, c),
 					formatNodeCell(rs, id, nodeW, c),
+					spCol,
 					tag,
 					renderPendingCell(rs, 16, c),
 				)
 				continue
 			}
-			fmt.Fprintf(b, "%s %s  %s\n",
+			pendingBar := renderScanBar(16, rs.Tick, c.on)
+			if rs.IsSlowHTTP() {
+				pendingBar = c.muted("queued")
+			}
+			fmt.Fprintf(b, "%s %s%s  %s\n",
 				c.muted("·"),
 				formatNodeCell(rs, id, nodeW, c),
-				renderScanBar(16, rs.Tick, c.on),
+				spCol,
+				pendingBar,
 			)
 			continue
 		}
 		if sm.HTTP == nil || !sm.Succeeded {
-			fmt.Fprintf(b, "%s %s  %s  %s\n",
+			fmt.Fprintf(b, "%s %s%s  %s  %s\n",
 				c.wrap(ansiCoral, "✖"),
 				formatNodeCell(rs, id, nodeW, c),
+				spCol,
 				c.wrap(ansiCoral, " ERR"),
 				c.wrap(ansiCoral, "× "+sampleErrorText(sm)),
 			)
@@ -653,9 +695,10 @@ func renderHTTPTable(b *strings.Builder, rs *gping.RunState, c styler, width int
 		}
 		proto := shortProto(h.Protocol)
 		ipCol := padRight(truncateWidth(formatIPWithMeta(rs, gping.DerefString(h.ResolvedIP), compact, ipW), ipW), ipW)
-		fmt.Fprintf(b, "%s %s  %s  %s  %s  %s  %s  %s  %s  %s  %s\n",
+		fmt.Fprintf(b, "%s %s%s  %s  %s  %s  %s  %s  %s  %s  %s  %s\n",
 			icon,
 			formatNodeCell(rs, id, nodeW, c),
+			spCol,
 			colorHTTPStatus(c, h.StatusCode),
 			c.muted(padRight(proto, 5)),
 			ipCol,
@@ -711,7 +754,7 @@ func renderTCPTable(b *strings.Builder, rs *gping.RunState, c styler, width int)
 	writeRule(b, c, totalW)
 
 	for _, id := range rs.SortedNodeIDs() {
-		car := c.muted(padRight(truncateWidth(rs.CarrierLabel(id), carW), carW))
+		car := formatCarrierCell(rs, id, carW, c)
 		sm, ok := rs.Samples[id]
 		if !ok {
 			if rs.Done {
@@ -790,7 +833,7 @@ func renderDNSTable(b *strings.Builder, rs *gping.RunState, c styler, width int)
 	writeRule(b, c, totalW)
 
 	for _, id := range rs.SortedNodeIDs() {
-		car := c.muted(padRight(truncateWidth(rs.CarrierLabel(id), carW), carW))
+		car := formatCarrierCell(rs, id, carW, c)
 		sm, ok := rs.Samples[id]
 		if !ok {
 			fmt.Fprintf(b, "%s %s  %s  %s\n",
@@ -859,7 +902,7 @@ func renderMTRTables(b *strings.Builder, rs *gping.RunState, c styler, width int
 			b.WriteByte('\n')
 		}
 		sm, ok := rs.Samples[id]
-		header := fmt.Sprintf("%s %s  %s", c.wrap(ansiCyan, "▸"), c.bold(rs.NodeDisplayName(id)), c.muted(rs.CarrierLabel(id)))
+		header := fmt.Sprintf("%s %s  %s%s", c.wrap(ansiCyan, "▸"), c.bold(rs.NodeDisplayName(id)), c.muted(rs.CarrierLabel(id)), formatSponsorSuffix(rs, id, c))
 		if !ok {
 			fmt.Fprintf(b, "%s  %s\n", header, renderPendingCell(rs, 16, c))
 			continue
@@ -970,19 +1013,23 @@ func renderSummaryFooter(b *strings.Builder, rs *gping.RunState, sum gping.Summa
 		}
 		fmt.Fprintf(b, "%s  %s\n", c.header("targets"), strings.Join(parts, c.muted("  |  ")))
 	}
+	if sponsors := rs.UniqueSponsors(); len(sponsors) > 0 {
+		fmt.Fprintf(b, "%s %s\n", c.header("sponsors"), formatSponsorList(sponsors, c))
+	}
 	if webURL := rs.WebURL(); webURL != "" {
-		fmt.Fprintf(b, "%s  %s\n", c.header("web    "), c.link(webURL))
+		fmt.Fprintf(b, "%s  %s\n", c.header("web    "), osc8Link(c.link(webURL), gping.SanitizeSponsorURL(webURL), c.on))
 		if rs.Done {
 			fmt.Fprintf(b, "\n%s %s %s\n",
 				c.muted(gping.InviteText),
 				c.muted("·"),
-				c.wrap(ansiCyan, gping.InviteURL),
+				osc8Link(c.wrap(ansiCyan, gping.InviteURL), gping.InviteURL, c.on),
 			)
 		}
 	}
 }
 
-// RenderStreamFooter formats the closing summary, canonical ping.je link, and invite line for --mode stream.
+// RenderStreamFooter formats the closing summary, sponsor attribution, canonical ping.je link,
+// and invite line for --mode stream.
 func RenderStreamFooter(rs *gping.RunState, color bool) string {
 	c := styler{on: color}
 	sum := rs.ComputeSummary()
@@ -1003,9 +1050,12 @@ func RenderStreamFooter(rs *gping.RunState, color bool) string {
 			fmtMs(*sum.MinMs), fmtMs(*sum.P50Ms), fmtMs(*sum.P95Ms), fmtMs(*sum.MaxMs), fmtMs(*sum.AvgMs)))
 	}
 	fmt.Fprintf(&b, "--- %s: %s ---\n", rs.Target, strings.Join(parts, " · "))
+	if sponsors := rs.UniqueSponsors(); len(sponsors) > 0 {
+		fmt.Fprintf(&b, "sponsors: %s\n", formatSponsorList(sponsors, c))
+	}
 	if webURL := rs.WebURL(); webURL != "" {
-		fmt.Fprintf(&b, "web: %s\n", c.link(webURL))
-		fmt.Fprintf(&b, "%s · %s\n", c.muted(gping.InviteText), gping.InviteURL)
+		fmt.Fprintf(&b, "web: %s\n", osc8Link(c.link(webURL), gping.SanitizeSponsorURL(webURL), c.on))
+		fmt.Fprintf(&b, "%s · %s\n", c.muted(gping.InviteText), osc8Link(gping.InviteURL, gping.InviteURL, c.on))
 	}
 	return b.String()
 }
@@ -1080,7 +1130,11 @@ func FormatStreamLine(rs *gping.RunState, sm gping.NodeSample, color bool) strin
 func RenderMarkdown(rs *gping.RunState) string {
 	var b strings.Builder
 	sum := rs.ComputeSummary()
-	fmt.Fprintf(&b, "### `ping.je` %s `%s`\n\n", rs.ProbeType, rs.Target)
+	headingTag := ""
+	if rs.IsSlowHTTP() {
+		headingTag = " (slow)"
+	}
+	fmt.Fprintf(&b, "### `ping.je` %s%s `%s`\n\n", rs.ProbeType, headingTag, rs.Target)
 	switch rs.ProbeType {
 	case gping.ProbeHTTP:
 		b.WriteString("| Node | Carrier | Code | Proto | Resolved IP | TTFB | Total | Body |\n")
@@ -1197,6 +1251,23 @@ func RenderMarkdown(rs *gping.RunState) string {
 		)
 	}
 	fmt.Fprintf(&b, "\n> **Summary**: %s\n", strings.Join(sumBits, " · "))
+	if sponsors := rs.UniqueSponsors(); len(sponsors) > 0 {
+		var spLinks []string
+		for _, sp := range sponsors {
+			name, safeURL, ok := gping.CleanNodeSponsor(&sp)
+			if !ok {
+				continue
+			}
+			if safeURL != "" {
+				spLinks = append(spLinks, fmt.Sprintf("[%s](%s)", mdLinkTextEsc(name), mdLinkURLEsc(safeURL)))
+			} else {
+				spLinks = append(spLinks, mdEsc(name))
+			}
+		}
+		if len(spLinks) > 0 {
+			fmt.Fprintf(&b, "> **Node sponsors**: %s\n", strings.Join(spLinks, " · "))
+		}
+	}
 	if webURL := rs.WebURL(); webURL != "" {
 		fmt.Fprintf(&b, "\nLive view: %s — *%s ([join here](%s))*\n", webURL, gping.InviteText, gping.InviteURL)
 	}
@@ -1207,19 +1278,39 @@ func RenderMarkdown(rs *gping.RunState) string {
 func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerMode, color bool) string {
 	c := styler{on: color}
 	var b strings.Builder
-	const totalW = 109
+	const totalW = 127
 	writeRule(&b, c, totalW)
-	fmt.Fprintf(&b, "%s  %s  %s  %s  %s  %s  %s\n",
+	fmt.Fprintf(&b, "%s  %s  %s  %s  %s  %s  %s  %s\n",
 		c.header(padRight("ID", 26)),
 		c.header(padRight("NAME", 24)),
 		c.header(padRight("LOC", 10)),
 		c.header(padRight("CARRIER / ISP", 18)),
+		c.header(padRight("SPONSOR", 16)),
 		c.header(padRight("STACK", 7)),
 		c.header(padRight("SCOPE", 10)),
 		c.header("STATE"),
 	)
 	writeRule(&b, c, totalW)
+	var uniqueSponsors []gping.NodeSponsor
+	seenSponsor := make(map[string]int)
 	for _, n := range nodes {
+		if name, safeURL, ok := gping.CleanNodeSponsor(n.Sponsor); ok {
+			key := strings.ToLower(name)
+			if idx, exists := seenSponsor[key]; exists {
+				if uniqueSponsors[idx].URL == nil && safeURL != "" {
+					u := safeURL
+					uniqueSponsors[idx].URL = &u
+				}
+			} else {
+				sp := gping.NodeSponsor{Name: name}
+				if safeURL != "" {
+					u := safeURL
+					sp.URL = &u
+				}
+				seenSponsor[key] = len(uniqueSponsors)
+				uniqueSponsors = append(uniqueSponsors, sp)
+			}
+		}
 		loc := gping.DerefString(n.Location.CountryCode)
 		if rc := gping.DerefString(n.Location.RegionCode); rc != "" {
 			loc = rc
@@ -1260,17 +1351,21 @@ func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerM
 		} else if n.Online {
 			state = c.wrap(ansiAmber, "▲ draining")
 		}
-		fmt.Fprintf(&b, "%s  %s  %s  %s  %s  %s  %s\n",
+		fmt.Fprintf(&b, "%s  %s  %s  %s  %s  %s  %s  %s\n",
 			c.muted(n.ID),
 			padRight(truncateWidth(n.Name, 24), 24),
 			padRight(truncateWidth(loc, 10), 10),
 			c.muted(padRight(truncateWidth(car, 18), 18)),
+			formatSponsorCell(n.Sponsor, 16, c),
 			padRight(stack, 7),
 			c.muted(padRight(n.Scope, 10)),
 			state,
 		)
 	}
 	writeRule(&b, c, totalW)
+	if len(uniqueSponsors) > 0 {
+		fmt.Fprintf(&b, "%s  %s\n", c.header("sponsors"), formatSponsorList(uniqueSponsors, c))
+	}
 	fmt.Fprintf(&b, "%s\n", c.muted(fmt.Sprintf("%d node(s) · endpoint %s (%s)", len(nodes), baseURL, mode)))
 	return b.String()
 }
@@ -1875,6 +1970,109 @@ func mdEsc(s string) string {
 	return strings.ReplaceAll(strings.TrimSpace(s), "|", "\\|")
 }
 
+func mdLinkTextEsc(s string) string {
+	r := strings.NewReplacer("\\", "\\\\", "[", "\\[", "]", "\\]", "|", "\\|")
+	return r.Replace(strings.TrimSpace(s))
+}
+
+func mdLinkURLEsc(s string) string {
+	r := strings.NewReplacer("(", "%28", ")", "%29", " ", "%20", "|", "%7C")
+	return r.Replace(strings.TrimSpace(s))
+}
+
+// osc8Link wraps label in a safe OSC-8 clickable terminal hyperlink when enabled and safeURL is a clean http(s) URL.
+func osc8Link(label, safeURL string, enabled bool) string {
+	if !enabled || label == "" || safeURL == "" {
+		return label
+	}
+	cleanURL := gping.SanitizeSponsorURL(safeURL)
+	if cleanURL == "" {
+		return label
+	}
+	return "\x1b]8;;" + cleanURL + "\x1b\\" + label + "\x1b]8;;\x1b\\"
+}
+
+func styleSponsorLabel(label, safeURL string, c styler) string {
+	if safeURL != "" {
+		styled := c.wrap(ansiCyan+ansiUnderline, label)
+		return osc8Link(styled, safeURL, c.on)
+	}
+	return c.wrap(ansiBlue, label)
+}
+
+func formatSponsorCell(sp *gping.NodeSponsor, width int, c styler) string {
+	name, safeURL, ok := gping.CleanNodeSponsor(sp)
+	if !ok {
+		return c.muted(padRight("—", width))
+	}
+	disp := truncateWidth(name, width)
+	pad := max(0, width-runewidth.StringWidth(disp))
+	return styleSponsorLabel(disp, safeURL, c) + strings.Repeat(" ", pad)
+}
+
+func formatCarrierCell(rs *gping.RunState, id string, carW int, c styler) string {
+	car := rs.CarrierLabel(id)
+	spName, spURL, hasSp := rs.Sponsor(id)
+	if !hasSp || carW < 8 {
+		return c.muted(padRight(truncateWidth(car, carW), carW))
+	}
+	const sep = " · "
+	sepW := runewidth.StringWidth(sep)
+	carVisW := runewidth.StringWidth(car)
+	spVisW := runewidth.StringWidth(spName)
+	if car == "" || car == "—" {
+		return formatSponsorCell(rs.Nodes[id].Sponsor, carW, c)
+	}
+	if carVisW+sepW+spVisW <= carW {
+		pad := carW - (carVisW + sepW + spVisW)
+		return c.muted(car+sep) + styleSponsorLabel(spName, spURL, c) + strings.Repeat(" ", pad)
+	}
+	// Preserve readable clickable sponsor alongside abbreviated carrier within exact carW.
+	avail := carW - sepW
+	if avail < 6 {
+		return c.muted(padRight(truncateWidth(car, carW), carW))
+	}
+	spBudget := min(spVisW, max(4, avail/2))
+	carBudget := avail - spBudget
+	if carBudget < 3 {
+		carBudget = 3
+		spBudget = avail - carBudget
+	}
+	carDisp := truncateWidth(car, carBudget)
+	spDisp := truncateWidth(spName, spBudget)
+	used := runewidth.StringWidth(carDisp) + sepW + runewidth.StringWidth(spDisp)
+	pad := max(0, carW-used)
+	return c.muted(carDisp+sep) + styleSponsorLabel(spDisp, spURL, c) + strings.Repeat(" ", pad)
+}
+
+func formatSponsorSuffix(rs *gping.RunState, id string, c styler) string {
+	name, safeURL, ok := rs.Sponsor(id)
+	if !ok {
+		return ""
+	}
+	return c.muted(" · ") + styleSponsorLabel(name, safeURL, c)
+}
+
+func formatSponsorList(sponsors []gping.NodeSponsor, c styler) string {
+	parts := make([]string, 0, len(sponsors))
+	for _, sp := range sponsors {
+		name, safeURL, ok := gping.CleanNodeSponsor(&sp)
+		if !ok {
+			continue
+		}
+		if safeURL != "" {
+			if c.on {
+				parts = append(parts, styleSponsorLabel(name, safeURL, c)+" "+c.muted("("+safeURL+")"))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s (%s)", name, safeURL))
+			}
+		} else {
+			parts = append(parts, styleSponsorLabel(name, "", c))
+		}
+	}
+	return strings.Join(parts, c.muted(" · "))
+}
+
 func truncateWidth(s string, maxW int) string {
 	if maxW <= 0 {
 		return ""
@@ -1904,24 +2102,53 @@ func padLeft(s string, w int) string {
 	return strings.Repeat(" ", w-sw) + s
 }
 
-// StripANSI removes ANSI CSI escape sequences for width calculations and plain-text tests.
+// StripANSI removes ANSI CSI and OSC (including OSC-8 hyperlink) escape sequences
+// for accurate visible-width calculations and plain-text tests.
 func StripANSI(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
-	inEsc := false
+	const (
+		stateText = iota
+		stateCSI
+		stateOSC
+		stateOSCEsc
+	)
+	state := stateText
 	for i := 0; i < len(s); i++ {
-		if inEsc {
-			if (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z') {
-				inEsc = false
+		ch := s[i]
+		switch state {
+		case stateCSI:
+			if ch >= 0x40 && ch <= 0x7e {
+				state = stateText
 			}
-			continue
+		case stateOSC:
+			if ch == 0x07 {
+				state = stateText
+			} else if ch == 0x1b {
+				state = stateOSCEsc
+			}
+		case stateOSCEsc:
+			if ch == '\\' {
+				state = stateText
+			} else if ch != 0x1b {
+				state = stateOSC
+			}
+		default:
+			if ch == 0x1b && i+1 < len(s) {
+				next := s[i+1]
+				if next == '[' {
+					state = stateCSI
+					i++
+					continue
+				}
+				if next == ']' {
+					state = stateOSC
+					i++
+					continue
+				}
+			}
+			b.WriteByte(ch)
 		}
-		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
-			inEsc = true
-			i++
-			continue
-		}
-		b.WriteByte(s[i])
 	}
 	return b.String()
 }

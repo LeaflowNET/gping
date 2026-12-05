@@ -298,7 +298,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 	// HTTP flags
 	var httpMethod, userAgent, referer, cookie, bodyData, contentType string
 	var customHeaders []string
-	var http1, http2, http3 bool
+	var http1, http2, http3, httpSlow bool
 	var maxRedirects int
 	fs.StringVarP(&httpMethod, "method", "X", "", "HTTP request method (GET,HEAD,POST,PUT,DELETE,OPTIONS)")
 	fs.StringArrayVarP(&customHeaders, "header", "H", nil, "Custom HTTP header 'Name: Value' (repeatable)")
@@ -310,6 +310,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 	fs.BoolVar(&http1, "http1", false, "Force HTTP/1.1")
 	fs.BoolVar(&http2, "http2", false, "Force HTTP/2")
 	fs.BoolVar(&http3, "http3", false, "Force HTTP/3 (QUIC)")
+	fs.BoolVar(&httpSlow, "slow", false, "Stagger HTTP node dispatch to avoid triggering target WAF/rate limits (HTTP only)")
 	fs.IntVar(&maxRedirects, "max-redirects", 5, "Maximum HTTP redirects to follow (0..10; 0 disables)")
 
 	var showHelp bool
@@ -352,6 +353,10 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 	}
 	if probeType == gping.ProbePing && (continuous || (fs.Changed("count") && count == 0)) {
 		probeType = gping.ProbeContinuousPing
+	}
+	if httpSlow && probeType != gping.ProbeHTTP {
+		fmt.Fprintln(stderr, "error: --slow is only supported for http probes (use ghttp --slow)")
+		return ExitUsage
 	}
 	waitChanged := fs.Changed("wait")
 	if waitChanged {
@@ -467,6 +472,10 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 			hasOpts = true
 		} else if http1 {
 			opts.HTTPVersion = "http1"
+			hasOpts = true
+		}
+		if httpSlow {
+			opts.HTTPPacing = gping.HTTPPacingSlow
 			hasOpts = true
 		}
 		if fs.Changed("max-redirects") {
@@ -1129,6 +1138,7 @@ Examples:
   gping --mode stream 1.1.1.1            Append-only log output (no cursor rewrite)
   gping --json --wait 10 1.1.1.1 | jq .summary
   ghttp https://example.com --http3 -v
+  ghttp https://example.com --slow       Staggered slow HTTP test (WAF-friendly)
   gdns @1.1.1.1:853 one.one.one.one HTTPS --dot
   gping --project <uuid> --private 10.0.0.1
 

@@ -387,3 +387,53 @@ func TestInstallLinksAndWaitArgNormalization(t *testing.T) {
 		t.Fatalf("expected shared multi-context config.yaml preserved: %v", err)
 	}
 }
+
+func TestSlowFlagHTTPOnly(t *testing.T) {
+	var gotPacing string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/challenge":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/nodes":
+			_, _ = w.Write([]byte(`{"items":[{"id":"01NODE00000000000000000001","scope":"official","name":"cn-gz","sponsor":{"name":"Leaflow","url":"https://leaflow.net"},"location":{"country_code":"CN"},"network":{"supports_ipv4":true},"online":true,"schedulable":true}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/dispatches":
+			var body struct {
+				Options struct {
+					HTTPPacing string `json:"http_pacing"`
+				} `json:"options"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotPacing = body.Options.HTTPPacing
+			_, _ = w.Write([]byte(`{"id":"01DISP00000000000000000001","viewer_id":"00000000-0000-0000-0000-000000000001","probe_type":"http","target":"https://example.com","canonical_target":"https://example.com/","node_ids":["01NODE00000000000000000001"],"completed":true,"samples":{"01NODE00000000000000000001":{"node_id":"01NODE00000000000000000001","sequence":1,"terminal":true,"succeeded":true,"emitted_at":"2026-12-05T00:00:00Z","http":{"resolved_ip":"93.184.216.34","protocol":"HTTP/2.0","status_code":200,"body_bytes":512,"ttfb_ms":15.0,"total_ms":25.0}}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Rejected on ping, mtr, tcp, dns.
+	for _, argv := range [][]string{
+		{"gping", "--slow", "1.1.1.1"},
+		{"gmtr", "--slow", "1.1.1.1"},
+		{"gtcp", "--slow", "1.1.1.1:443"},
+		{"gdns", "--slow", "example.com"},
+	} {
+		var out, errBuf bytes.Buffer
+		if code := Main(argv, "0.3.0", nil, &out, &errBuf); code != ExitUsage {
+			t.Errorf("argv=%v: got exit %d, want ExitUsage; stderr=%s", argv, code, errBuf.String())
+		}
+	}
+
+	// Accepted on ghttp, sends http_pacing="slow", renders sponsor & slow web link.
+	var out, errBuf bytes.Buffer
+	code := Main([]string{"ghttp", "--anon", "--api", srv.URL, "--wait", "5", "--slow", "https://example.com"}, "0.3.0", nil, &out, &errBuf)
+	if code != ExitOK || gotPacing != gping.HTTPPacingSlow {
+		t.Fatalf("ghttp --slow failed code=%d pacing=%q stderr=%s stdout=%s", code, gotPacing, errBuf.String(), out.String())
+	}
+	for _, want := range []string{"SLOW", "Leaflow (https://leaflow.net)", "https://ping.je/http/https://example.com?pacing=slow"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("expected %q in output:\n%s", want, out.String())
+		}
+	}
+}

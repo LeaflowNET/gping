@@ -65,6 +65,9 @@ func BuildWebURL(webBase, probeType, target string, opts *DispatchOptions) strin
 			if hv := strings.ToLower(strings.TrimSpace(opts.HTTPVersion)); hv != "" && hv != "auto" {
 				q.Set("http_version", hv)
 			}
+			if strings.EqualFold(strings.TrimSpace(opts.HTTPPacing), HTTPPacingSlow) {
+				q.Set("pacing", HTTPPacingSlow)
+			}
 		case ProbeMTR:
 			if opts.MaxHops > 0 && opts.MaxHops != 30 {
 				q.Set("max_hops", strconv.Itoa(opts.MaxHops))

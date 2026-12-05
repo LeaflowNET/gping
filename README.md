@@ -67,6 +67,7 @@ gping --markdown --wait 10 1.1.1.1
 
 # HTTP / TLS / HTTP3 timing waterfall
 ghttp https://example.com --http3 -v
+ghttp https://example.com --slow        # Staggered slow mode (WAF/rate-limit friendly, HTTP only)
 ghttp https://example.com -X HEAD -H "Accept: application/json"
 
 # MTR route trace
@@ -81,7 +82,7 @@ gtcp example.com -p 443
 gdns example.com AAAA
 gdns @1.1.1.1:853 one.one.one.one HTTPS --dot
 
-# List available probe nodes
+# List available probe nodes (includes clickable sponsor links in OSC-8 terminals)
 gping nodes
 ```
 

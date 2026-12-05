@@ -6,11 +6,13 @@ import (
 	"maps"
 	"math"
 	"net/netip"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // RunState tracks nodes, live samples, continuous ping history, IP metadata, and
@@ -179,6 +181,113 @@ func (rs *RunState) WebURL() string {
 		target = rs.Dispatch.Target
 	}
 	return BuildWebURL(rs.WebBaseURL, rs.ProbeType, target, rs.RequestOptions)
+}
+
+// IsSlowHTTP reports whether this run uses staggered slow HTTP dispatch pacing.
+func (rs *RunState) IsSlowHTTP() bool {
+	return rs.ProbeType == ProbeHTTP &&
+		rs.RequestOptions != nil &&
+		strings.EqualFold(strings.TrimSpace(rs.RequestOptions.HTTPPacing), HTTPPacingSlow)
+}
+
+// SanitizeSponsorName removes ASCII/C1 terminal control characters and invalid UTF-8 bytes from a sponsor label.
+func SanitizeSponsorName(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		if r == utf8.RuneError && size == 1 {
+			// Skip raw invalid UTF-8 bytes (including raw 0x9b 8-bit CSI).
+			i++
+			continue
+		}
+		i += size
+		switch {
+		case r == '\t' || r == '\n' || r == '\r':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(strings.Join(strings.Fields(b.String()), " "))
+}
+
+// SanitizeSponsorURL validates that raw is a valid UTF-8 http:// or https:// URL containing
+// no terminal control characters, returning the cleaned URL string or empty string if invalid/unsafe.
+func SanitizeSponsorURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || !utf8.ValidString(s) {
+		return ""
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return ""
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return u.String()
+}
+
+// CleanNodeSponsor returns sanitized sponsor name and optional http(s) URL for sp.
+func CleanNodeSponsor(sp *NodeSponsor) (name, safeURL string, ok bool) {
+	if sp == nil {
+		return "", "", false
+	}
+	name = SanitizeSponsorName(sp.Name)
+	if name == "" {
+		return "", "", false
+	}
+	if sp.URL != nil {
+		safeURL = SanitizeSponsorURL(*sp.URL)
+	}
+	return name, safeURL, true
+}
+
+// Sponsor returns the sanitized sponsor attribution for nodeID, if present.
+func (rs *RunState) Sponsor(nodeID string) (name, safeURL string, ok bool) {
+	n, exists := rs.Nodes[nodeID]
+	if !exists {
+		return "", "", false
+	}
+	return CleanNodeSponsor(n.Sponsor)
+}
+
+// UniqueSponsors returns deduplicated sanitized sponsors across dispatched nodes,
+// preserving first-seen display order and preferring entries with a valid URL.
+func (rs *RunState) UniqueSponsors() []NodeSponsor {
+	var out []NodeSponsor
+	idxByKey := make(map[string]int)
+	for _, id := range rs.SortedNodeIDs() {
+		name, safeURL, ok := rs.Sponsor(id)
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(name)
+		if idx, exists := idxByKey[key]; exists {
+			if out[idx].URL == nil && safeURL != "" {
+				u := safeURL
+				out[idx].URL = &u
+			}
+			continue
+		}
+		sp := NodeSponsor{Name: name}
+		if safeURL != "" {
+			u := safeURL
+			sp.URL = &u
+		}
+		idxByKey[key] = len(out)
+		out = append(out, sp)
+	}
+	return out
 }
 
 // ExpectedPingCount returns the configured ICMP packet count (default 4).
@@ -792,6 +901,20 @@ func WithIPVersion(v string) RunOption {
 	}
 }
 
+// WithSlowMode configures staggered HTTP dispatch pacing ("slow" when enabled, "fast" otherwise).
+// Only supported for HTTP probes ([ProbeHTTP]).
+func WithSlowMode(enabled bool) RunOption {
+	return func(rc *runConfig) {
+		rc.optionsMutators = append(rc.optionsMutators, func(o *DispatchOptions) {
+			if enabled {
+				o.HTTPPacing = HTTPPacingSlow
+			} else {
+				o.HTTPPacing = HTTPPacingFast
+			}
+		})
+	}
+}
+
 // WithWait switches the dispatch to synchronous single-request mode (?wait=<seconds>, 0..30).
 func WithWait(seconds int) RunOption {
 	return func(rc *runConfig) {
@@ -1191,6 +1314,20 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 			maxWait = 35 * time.Second
 			if probeType == ProbeMTR {
 				maxWait = 60 * time.Second
+			} else if probeType == ProbeHTTP && req.Options != nil && strings.EqualFold(strings.TrimSpace(req.Options.HTTPPacing), HTTPPacingSlow) {
+				n := len(disp.NodeIDs)
+				batches := n
+				if n > 12 {
+					batches = (n + 1) / 2
+				}
+				est := time.Duration(batches)*1500*time.Millisecond + 30*time.Second
+				if est < 90*time.Second {
+					est = 90 * time.Second
+				}
+				if est > 210*time.Second {
+					est = 210 * time.Second
+				}
+				maxWait = est
 			}
 		}
 		workers.Add(1)

@@ -35,6 +35,12 @@ const (
 	ProbeMTR            = "mtr"
 )
 
+// Supported HTTP dispatch pacing strategies matching the ping.je OpenAPI contract.
+const (
+	HTTPPacingFast = "fast"
+	HTTPPacingSlow = "slow"
+)
+
 var (
 	// ErrNoCredentials indicates no signed-in Leaflow credentials are available.
 	ErrNoCredentials = errors.New("not logged in")
@@ -149,11 +155,18 @@ type NodeNetworkSummary struct {
 	SupportsHTTP3      bool           `json:"supports_http3"`
 }
 
+// NodeSponsor describes an optional third-party sponsor attributed to a probe node.
+type NodeSponsor struct {
+	Name string  `json:"name"`
+	URL  *string `json:"url,omitempty"`
+}
+
 // NodeInfo describes a schedulable or listed probe node.
 type NodeInfo struct {
 	ID                           string             `json:"id"`
 	Scope                        string             `json:"scope"`
 	Name                         string             `json:"name"`
+	Sponsor                      *NodeSponsor       `json:"sponsor,omitempty"`
 	Location                     NodeLocation       `json:"location"`
 	Network                      NodeNetworkSummary `json:"network"`
 	Online                       bool               `json:"online"`
@@ -366,6 +379,7 @@ type DispatchOptions struct {
 	DNSSEC        bool         `json:"dnssec,omitempty"`
 	HTTPVersion   string       `json:"http_version,omitempty"`
 	HTTPMethod    string       `json:"http_method,omitempty"`
+	HTTPPacing    string       `json:"http_pacing,omitempty"`
 	Referer       string       `json:"referer,omitempty"`
 	UserAgent     string       `json:"user_agent,omitempty"`
 	Cookie        string       `json:"cookie,omitempty"`

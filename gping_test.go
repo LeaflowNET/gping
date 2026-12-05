@@ -344,3 +344,70 @@ func TestAltchaFetchAndParallelSolve(t *testing.T) {
 		t.Fatalf("VerifySolution failed: %+v err=%v", vr, err)
 	}
 }
+
+func TestSponsorSanitizationAndDedup(t *testing.T) {
+	if got := SanitizeSponsorName("Leaflow\x1b]8;;https://evil\x07\r\n  Net\x9b"); got != "Leaflow]8;;https://evil Net" {
+		t.Fatalf("unexpected sanitized name: %q", got)
+	}
+	for _, bad := range []string{
+		"",
+		"javascript:alert(1)",
+		"data:text/html,hi",
+		"file:///etc/passwd",
+		"ftp://example.com",
+		"https://leaflow.net\x1b\\bad",
+		"https://leaflow.net\x07bad",
+		"https://",
+	} {
+		if got := SanitizeSponsorURL(bad); got != "" {
+			t.Errorf("expected SanitizeSponsorURL(%q) == empty, got %q", bad, got)
+		}
+	}
+	if got := SanitizeSponsorURL("https://leaflow.net/path?a=1"); got != "https://leaflow.net/path?a=1" {
+		t.Fatalf("unexpected valid url: %q", got)
+	}
+
+	goodURL := "https://leaflow.net"
+	jsURL := "javascript:alert(1)"
+	rs := NewRunState(ProbePing, "1.1.1.1", CallerAnonymous, "", "name", false)
+	rs.AttachDispatch(&Dispatch{
+		ID: "d-sp", ProbeType: ProbePing, Target: "1.1.1.1",
+		NodeIDs: []string{"n1", "n2", "n3"},
+	}, map[string]NodeInfo{
+		"n1": {ID: "n1", Name: "alpha", Sponsor: &NodeSponsor{Name: "Leaflow"}},
+		"n2": {ID: "n2", Name: "beta", Sponsor: &NodeSponsor{Name: "leaflow", URL: &goodURL}},
+		"n3": {ID: "n3", Name: "gamma", Sponsor: &NodeSponsor{Name: "EvilLink", URL: &jsURL}},
+	})
+	uniq := rs.UniqueSponsors()
+	if len(uniq) != 2 {
+		t.Fatalf("expected 2 unique sponsors, got %+v", uniq)
+	}
+	if uniq[0].Name != "Leaflow" || DerefString(uniq[0].URL) != goodURL {
+		t.Fatalf("expected Leaflow with upgraded URL, got %+v", uniq[0])
+	}
+	if uniq[1].Name != "EvilLink" || uniq[1].URL != nil {
+		t.Fatalf("expected EvilLink with stripped javascript URL, got %+v", uniq[1])
+	}
+}
+
+func TestSlowModeOptionAndWebURL(t *testing.T) {
+	rc := defaultRunConfig()
+	WithSlowMode(true)(rc)
+	req := DispatchRequest{ProbeType: ProbeHTTP, Target: "https://example.com"}
+	rc.applyToRequest(&req)
+	if req.Options == nil || req.Options.HTTPPacing != HTTPPacingSlow {
+		t.Fatalf("expected http_pacing=slow, got %+v", req.Options)
+	}
+	gotURL := BuildWebURL(DefaultWebBase, ProbeHTTP, "https://example.com", req.Options)
+	if gotURL != "https://ping.je/http/https://example.com?pacing=slow" {
+		t.Fatalf("unexpected slow HTTP web url: %q", gotURL)
+	}
+	fastURL := BuildWebURL(DefaultWebBase, ProbeHTTP, "https://example.com", &DispatchOptions{HTTPPacing: HTTPPacingFast})
+	if fastURL != "https://ping.je/http/https://example.com" {
+		t.Fatalf("fast pacing should be omitted from web url, got %q", fastURL)
+	}
+	pingURL := BuildWebURL(DefaultWebBase, ProbePing, "1.1.1.1", &DispatchOptions{HTTPPacing: HTTPPacingSlow})
+	if pingURL != "https://ping.je/ping/1.1.1.1" {
+		t.Fatalf("non-HTTP probe should never include pacing param, got %q", pingURL)
+	}
+}
