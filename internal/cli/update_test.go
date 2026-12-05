@@ -432,3 +432,29 @@ func TestResolveUpdateAliasesAndSemver(t *testing.T) {
 		t.Fatalf("expected stable > prerelease, got cmp=%d ok=%v", cmp, ok)
 	}
 }
+
+func TestDNSRejectsIPLiterals(t *testing.T) {
+	for _, argv := range [][]string{
+		{"gdns", "1.1.1.1"},
+		{"gdns", "223.5.5.5."},
+		{"gdns", "2606:4700:4700::1111"},
+		{"gdns", "[2606:4700:4700::1111]"},
+		{"gping", "dns", "@1.1.1.1", "8.8.8.8"},
+	} {
+		var out, errBuf bytes.Buffer
+		if code := Main(argv, "0.3.3", nil, &out, &errBuf); code != ExitUsage {
+			t.Errorf("%v: got exit %d, want ExitUsage; stderr=%q", argv, code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "not an IP address") || !strings.Contains(errBuf.String(), "in-addr.arpa") {
+			t.Errorf("%v: expected clear DNS IP error + PTR hint, got %q", argv, errBuf.String())
+		}
+	}
+
+	// Verify resolver IP (@1.1.1.1) with domain and reverse PTR arpa names remain accepted.
+	if isIPLiteral("example.com") || isIPLiteral("1.1.1.1.in-addr.arpa") || isIPLiteral("1.0.0.0.ip6.arpa") {
+		t.Fatal("valid domain / PTR arpa name misclassified as IP literal")
+	}
+	if !isIPLiteral("1.1.1.1") || !isIPLiteral("223.5.5.5.") || !isIPLiteral("[::1]") {
+		t.Fatal("IP literal not detected")
+	}
+}

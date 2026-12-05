@@ -125,7 +125,7 @@ func TestDecodeRealtimeFrameEventBusAndFallback(t *testing.T) {
 func TestSDKRunWithEventBusBatchAndFinalBackfill(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	var wsURL string
-	var backfillCalls atomic.Int32
+	var wsSent atomic.Bool
 	var closed atomic.Bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -151,13 +151,13 @@ func TestSDKRunWithEventBusBatchAndFinalBackfill(t *testing.T) {
 				},
 			})
 		case strings.HasSuffix(r.URL.Path, "/samples"):
-			n := backfillCalls.Add(1)
+			afterWS := wsSent.Load()
 			meta := map[string]any{}
-			if n >= 2 {
+			if afterWS {
 				meta["1.1.1.1"] = map[string]any{"ip": "1.1.1.1", "country_code": "AU", "city": "South Brisbane", "asn": 13335, "org": "Cloudflare, Inc"}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"active": n < 2, "probe_type": "ping", "canonical_target": "1.1.1.1",
+				"active": !afterWS, "probe_type": "ping", "canonical_target": "1.1.1.1",
 				"samples": map[string]any{}, "ip_metadata": meta,
 			})
 		case strings.HasSuffix(r.URL.Path, ":close"):
@@ -174,6 +174,7 @@ func TestSDKRunWithEventBusBatchAndFinalBackfill(t *testing.T) {
 			_ = c.WriteJSON(map[string]any{"type": "authenticated"})
 			_ = c.ReadJSON(&msg)
 			// Emit EventBus batch without ip_metadata to verify final enrichment backfill runs automatically.
+			wsSent.Store(true)
 			_ = c.WriteJSON(map[string]any{
 				"type": "messages",
 				"messages": []map[string]any{

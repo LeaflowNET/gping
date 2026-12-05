@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -403,6 +404,11 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		return code
 	}
 	target := strings.TrimSpace(pos[0])
+	if probeType == gping.ProbeDNS && isIPLiteral(target) {
+		return reportUsage(stderr, asJSON,
+			fmt.Sprintf("dns queries require a domain name, not an IP address (%s)", target),
+			"pass a domain like 'example.com' (for reverse PTR, use .in-addr.arpa or .ip6.arpa)")
+	}
 
 	if ipv4Only && ipv6Only {
 		return reportUsage(stderr, asJSON, "-4 and -6 cannot be combined", fmt.Sprintf("pass only one of -4 or -6 (run '%s --help' for usage)", cmdPath))
@@ -1193,6 +1199,18 @@ func normalizeWaitArgsForFlags(args []string, fs *pflag.FlagSet) []string {
 		out = append(out, a)
 	}
 	return out
+}
+
+func isIPLiteral(raw string) bool {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	s = strings.TrimRight(s, ".")
+	if s == "" {
+		return false
+	}
+	_, err := netip.ParseAddr(s)
+	return err == nil
 }
 
 func isASCIIInt(s string) bool {
