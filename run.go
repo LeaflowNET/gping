@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"math"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"sort"
@@ -1118,6 +1119,10 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 		bCtx, cancel := context.WithTimeout(parent, timeout)
 		defer cancel()
 		sr, bErr := c.GetDispatchSamples(bCtx, disp.ID)
+		if dispatchGone(bErr) {
+			runCancel()
+			return
+		}
 		if bErr != nil || sr == nil {
 			return
 		}
@@ -1131,7 +1136,7 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 				}
 			}
 		}
-		if (!sr.Active || rs.AllTerminal()) && probeType != ProbeContinuousPing {
+		if !sr.Active || (probeType != ProbeContinuousPing && rs.AllTerminal()) {
 			rs.Finalize(false)
 			runCancel()
 		}
@@ -1142,10 +1147,13 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 		hCtx, cancel := context.WithTimeout(rCtx, 5*time.Second)
 		defer cancel()
 		resp, hErr := c.HeartbeatDispatch(hCtx, disp.ID, disp.ViewerID, true)
+		if dispatchGone(hErr) {
+			runCancel()
+		}
 		if hErr != nil || resp == nil {
 			return getGrant(), false
 		}
-		if !resp.Active && probeType != ProbeContinuousPing {
+		if !resp.Active {
 			fetchBackfill(context.Background(), 3*time.Second)
 			mu.Lock()
 			rs.Finalize(false)
@@ -1183,11 +1191,15 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 				hCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
 				resp, hErr := c.HeartbeatDispatch(hCtx, disp.ID, disp.ViewerID, wantRenew)
 				cancel()
+				if dispatchGone(hErr) {
+					runCancel()
+					return
+				}
 				if hErr == nil && resp != nil {
 					if resp.Realtime != nil && resp.Realtime.Ticket != "" {
 						setGrant(*resp.Realtime)
 					}
-					if !resp.Active && probeType != ProbeContinuousPing {
+					if !resp.Active {
 						fetchBackfill(context.Background(), 3*time.Second)
 						mu.Lock()
 						rs.Finalize(false)
@@ -1282,7 +1294,12 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 			if time.Since(started) >= 10*time.Second {
 				backoff = time.Second
 			}
-			if sErr != nil && errors.Is(sErr, ErrRealtimeAuthFailed) {
+			if errors.Is(sErr, ErrDispatchExpired) {
+				fetchBackfill(runCtx, 4*time.Second)
+				runCancel()
+				return
+			}
+			if errors.Is(sErr, ErrRealtimeAuthFailed) {
 				renewGrant(runCtx)
 			}
 			fetchBackfill(runCtx, 4*time.Second)
@@ -1363,6 +1380,11 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 	res := rs.Result()
 	mu.Unlock()
 	return res, nil
+}
+
+func dispatchGone(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusGone
 }
 
 func cleanStrings(in []string, upper bool) []string {

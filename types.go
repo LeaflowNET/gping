@@ -44,6 +44,8 @@ const (
 var (
 	// ErrNoCredentials indicates no signed-in Leaflow credentials are available.
 	ErrNoCredentials = errors.New("not logged in")
+	// ErrDispatchExpired indicates the viewer can no longer subscribe to this dispatch.
+	ErrDispatchExpired = errors.New("dispatch expired")
 	// ErrRealtimeAuthFailed indicates the realtime WebSocket rejected the ticket.
 	ErrRealtimeAuthFailed = errors.New("realtime auth failed")
 )

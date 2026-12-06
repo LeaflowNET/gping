@@ -348,3 +348,63 @@ func TestSlowModeOptionAndWebURL(t *testing.T) {
 		t.Fatalf("non-HTTP probe should never include pacing param, got %q", pingURL)
 	}
 }
+
+func TestContinuousRunStopsOnServerEnd(t *testing.T) {
+	for _, signal := range []string{"inactive snapshot", "expired viewer", "gone snapshot", "transient disconnect"} {
+		t.Run(signal, func(t *testing.T) {
+			var connections atomic.Int32
+			upgrader := websocket.Upgrader{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/dispatches"):
+					_ = json.NewEncoder(w).Encode(Dispatch{ID: "d", ViewerID: "v", ProbeType: ProbeContinuousPing, Target: "192.0.2.1", NodeIDs: []string{"n"}, Realtime: RealtimeGrant{URL: "ws://" + r.Host + "/realtime/ws", Topic: "samples", Ticket: "test"}})
+				case strings.HasSuffix(r.URL.Path, "/realtime/ws"):
+					conn, err := upgrader.Upgrade(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer conn.Close()
+					attempt := connections.Add(1)
+					if _, _, err = conn.ReadMessage(); err != nil {
+						return
+					}
+					if err = conn.WriteJSON(map[string]string{"type": "authenticated"}); err != nil {
+						return
+					}
+					if _, _, err = conn.ReadMessage(); err != nil {
+						return
+					}
+					if signal == "expired viewer" || (signal == "transient disconnect" && attempt == 2) {
+						_ = conn.WriteJSON(map[string]string{"type": "error", "message": "dispatch expired"})
+					}
+				case strings.HasSuffix(r.URL.Path, "/samples"):
+					if signal == "gone snapshot" {
+						w.WriteHeader(http.StatusGone)
+						return
+					}
+					// A shared dispatch can stay active after this viewer has left.
+					_ = json.NewEncoder(w).Encode(SamplesResponse{Active: signal != "inactive snapshot"})
+				case strings.HasSuffix(r.URL.Path, ":close"):
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			client := NewClient(WithBaseURL(srv.URL), WithChallengeSolver(func(context.Context, *http.Client, string, string, bool) (string, error) { return "", nil }))
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			_, err := client.Run(ctx, DispatchRequest{ProbeType: ProbeContinuousPing, Target: "192.0.2.1"}, WithFetchNodes(false))
+			if err != nil || ctx.Err() != nil {
+				t.Fatalf("run failed to stop on server end: err=%v ctx=%v", err, ctx.Err())
+			}
+			want := int32(1)
+			if signal == "transient disconnect" {
+				want = 2
+			}
+			if got := connections.Load(); got != want {
+				t.Fatalf("got %d connections, want %d", got, want)
+			}
+		})
+	}
+}

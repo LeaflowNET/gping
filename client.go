@@ -527,7 +527,10 @@ func (c *Client) StreamRealtime(ctx context.Context, grant RealtimeGrant, probeT
 		if err != nil {
 			return err
 		}
-		events, topMeta := DecodeRealtimeFrame(probeType, raw)
+		events, topMeta, frameErr := decodeRealtimeFrame(probeType, raw)
+		if frameErr != nil {
+			return frameErr
+		}
 		if onEvent == nil {
 			continue
 		}
@@ -554,25 +557,34 @@ func (c *Client) StreamRealtime(ctx context.Context, grant RealtimeGrant, probeT
 // DecodeRealtimeFrame decodes a single raw JSON WebSocket frame from the primary Go built-in
 // /v1/realtime/ws (or /api/v1/realtime/ws) endpoint ({"type":"event","data":{...}}).
 func DecodeRealtimeFrame(fallbackProbeType string, raw []byte) ([]LiveEvent, map[string]IPMetadata) {
+	events, meta, _ := decodeRealtimeFrame(fallbackProbeType, raw)
+	return events, meta
+}
+
+func decodeRealtimeFrame(fallbackProbeType string, raw []byte) ([]LiveEvent, map[string]IPMetadata, error) {
 	var env struct {
+		Message    string                `json:"message"`
 		Type       string                `json:"type"`
 		IPMetadata map[string]IPMetadata `json:"ip_metadata"`
 		Data       json.RawMessage       `json:"data"`
 	}
 	if json.Unmarshal(raw, &env) != nil {
-		return nil, nil
+		return nil, nil, nil
+	}
+	if env.Type == "error" && env.Message == "dispatch expired" {
+		return nil, nil, ErrDispatchExpired
 	}
 	switch env.Type {
 	case "event":
 		if len(env.Data) == 0 {
-			return nil, env.IPMetadata
+			return nil, env.IPMetadata, nil
 		}
 		if ev, ok := decodeRealtimePayload(fallbackProbeType, env.Data); ok {
-			return []LiveEvent{ev}, env.IPMetadata
+			return []LiveEvent{ev}, env.IPMetadata, nil
 		}
-		return nil, env.IPMetadata
+		return nil, env.IPMetadata, nil
 	default:
-		return nil, nil
+		return nil, nil, nil
 	}
 }
 
