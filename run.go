@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -517,32 +518,15 @@ func (rs *RunState) NodeCountryAndName(id string) (cc, name string) {
 	return cc, name
 }
 
-// CarrierLabel returns the shortest human-readable carrier or ISP name for a node.
-func (rs *RunState) CarrierLabel(id string) string {
-	n, ok := rs.Nodes[id]
-	if !ok {
+// ASNLabel formats the routing ASN for a node.
+func (n NodeNetworkSummary) ASNLabel() string {
+	if n.ASN == nil || *n.ASN <= 0 || *n.ASN > math.MaxUint32 {
 		return "—"
 	}
-	if len(n.Network.Carriers) > 0 {
-		c := n.Network.Carriers[0]
-		if c.ShortName != "" {
-			return c.ShortName
-		}
-		if c.DisplayName != "" {
-			return c.DisplayName
-		}
-		if c.Code != "" {
-			return c.Code
-		}
-	}
-	if code := DerefString(n.Network.PrimaryCarrierCode); code != "" {
-		return code
-	}
-	if isp := DerefString(n.Network.ISPName); isp != "" {
-		return isp
-	}
-	return "—"
+	return "AS" + strconv.FormatInt(*n.ASN, 10)
 }
+
+func (rs *RunState) ASNLabel(id string) string { return rs.Nodes[id].Network.ASNLabel() }
 
 // PrimaryLatency extracts the representative latency in milliseconds from a node sample.
 func (rs *RunState) PrimaryLatency(nodeID string, sm NodeSample) (float64, bool) {
@@ -820,11 +804,11 @@ func WithContinents(codes ...string) RunOption {
 	}
 }
 
-// WithCarriers filters dispatched nodes by carrier codes (e.g. "cn.telecom", "cn.bgp").
-func WithCarriers(codes ...string) RunOption {
+// WithASNs filters dispatched nodes by routing ASN.
+func WithASNs(asns ...uint32) RunOption {
 	return func(rc *runConfig) {
 		rc.selectorMutators = append(rc.selectorMutators, func(s *DispatchSelector) {
-			s.CarrierCodes = cleanStrings(codes, false)
+			s.ASNs = append([]uint32(nil), asns...)
 		})
 	}
 }
@@ -847,7 +831,7 @@ func WithMaxNodes(n int) RunOption {
 	}
 }
 
-// WithStrategy sets the server selection strategy (e.g. "global_balanced", "per_region_carrier").
+// WithStrategy sets the server selection strategy (e.g. "global_balanced", "per_region_asn").
 func WithStrategy(strategy string) RunOption {
 	return func(rc *runConfig) {
 		rc.selectorMutators = append(rc.selectorMutators, func(s *DispatchSelector) {
@@ -994,9 +978,7 @@ func (c *Client) DNS(ctx context.Context, domain string, opts ...RunOption) (*Ru
 	return c.Run(ctx, DispatchRequest{ProbeType: ProbeDNS, Target: domain}, opts...)
 }
 
-// Run creates a dispatch, streams real-time samples (with automatic EventBus batch decoding,
-// gentle backfill recovery, lease heartbeats, ticket renewal, and final IP metadata enrichment),
-// closes the viewer lease cleanly on exit, and returns the finalized [RunResult].
+// Run opens a dispatch, streams samples, fills gaps from the API, and releases the viewer lease on exit.
 func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption) (*RunResult, error) {
 	rc := defaultRunConfig()
 	for _, opt := range opts {
@@ -1178,9 +1160,7 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 		return getGrant(), false
 	}
 
-	// Heartbeat loop: skipped while connected to the primary Go built-in WS (where RFC 6455
-	// Ping/Pong renews the viewer lease automatically). Runs only during WS disconnect fallback
-	// or when talking to legacy EventBus (DEPRECATED(eventbus-compat)).
+	// HTTP renews the lease during reconnect. An attached WebSocket uses RFC 6455 Ping/Pong.
 	hbSec := disp.HeartbeatSeconds
 	if hbSec <= 0 {
 		hbSec = 15
@@ -1196,7 +1176,7 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 				return
 			case <-ticker.C:
 				g := getGrant()
-				if isNativeRealtimeGrant(g) && wsConnected.Load() {
+				if wsConnected.Load() {
 					continue
 				}
 				wantRenew := !g.ExpiresAt.IsZero() && time.Until(g.ExpiresAt) < 2*time.Minute
@@ -1220,8 +1200,7 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 		}
 	}()
 
-	// Gentle backup backfill loop for one-shot probes in case WS disconnects or a legacy
-	// EventBus frame (DEPRECATED(eventbus-compat)) omits GeoIP enrichment.
+	// Recover missing one-shot samples after a disconnect or a prolonged gap.
 	if probeType != ProbeContinuousPing {
 		workers.Add(1)
 		go func() {
@@ -1241,7 +1220,7 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 					if done {
 						return
 					}
-					nativeLive := isNativeRealtimeGrant(getGrant()) && wsConnected.Load()
+					nativeLive := wsConnected.Load()
 					idleThreshold := 1800 * time.Millisecond
 					if nativeLive {
 						idleThreshold = 6 * time.Second
@@ -1254,8 +1233,7 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 		}()
 	}
 
-	// Realtime WebSocket reader: primary Go built-in WS (/realtime/ws) with temporary legacy
-	// EventBus batch-frame compatibility (DEPRECATED(eventbus-compat)).
+	// Realtime WebSocket reader: native WebSocket (/realtime/ws).
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
@@ -1272,12 +1250,11 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 				}
 			}
 			started := time.Now()
-			nativeWS := isNativeRealtimeGrant(g)
 			sErr := c.StreamRealtime(runCtx, g, probeType, func() {
 				wsConnected.Store(true)
 				// Fresh Go WS probes start after subscribe and replay buffered samples inline,
-				// so only run an immediate backfill when joining an existing dispatch or on legacy EventBus.
-				if !nativeWS || disp.Joined {
+				// so only run an immediate backfill when joining an existing dispatch.
+				if disp.Joined {
 					workers.Add(1)
 					go func() {
 						defer workers.Done()
@@ -1370,7 +1347,7 @@ func (c *Client) Run(ctx context.Context, req DispatchRequest, opts ...RunOption
 	runCancel()
 	workers.Wait()
 
-	// Enrich GeoIP / ASN metadata if realtime EventBus delivered all terminal samples without it.
+	// Enrich GeoIP / ASN metadata if the live stream delivered all terminal samples without it.
 	parentCanceled := ctx.Err() != nil
 	if !parentCanceled && probeType != ProbeContinuousPing {
 		mu.Lock()

@@ -19,17 +19,17 @@ func TestRenderFrameNoStippleNoSpinnersAndCleanFailureStates(t *testing.T) {
 		"n-hk": {
 			ID: "n-hk", Name: "pingje-cn-hk",
 			Location: gping.NodeLocation{CountryCode: strPtr("HK")},
-			Network:  gping.NodeNetworkSummary{ISPName: strPtr("Byteplus Pte. Ltd.")},
+			Network:  gping.NodeNetworkSummary{ASN: i64Ptr(13335)},
 		},
 		"n-bj": {
 			ID: "n-bj", Name: "pingje-cn-beijing",
 			Location: gping.NodeLocation{CountryCode: strPtr("CN")},
-			Network:  gping.NodeNetworkSummary{Carriers: []gping.CarrierBrief{{ShortName: "多线 BGP"}}},
+			Network:  gping.NodeNetworkSummary{ASN: i64Ptr(64500)},
 		},
 		"n-sh": {
 			ID: "n-sh", Name: "pingje-cn-shanghai",
 			Location: gping.NodeLocation{CountryCode: strPtr("CN")},
-			Network:  gping.NodeNetworkSummary{Carriers: []gping.CarrierBrief{{ShortName: "多线 BGP"}}},
+			Network:  gping.NodeNetworkSummary{ASN: i64Ptr(64500)},
 		},
 	}
 	rs.AttachDispatch(&gping.Dispatch{
@@ -88,7 +88,7 @@ func TestRenderFrameNoStippleNoSpinnersAndCleanFailureStates(t *testing.T) {
 		"33%",
 		"× no reply (0/4)",
 		"× timeout",
-		"Byteplus Pte. Ltd.",
+		"AS13335",
 		"https://ping.je/ping/1.1.1.1",
 		gping.InviteText,
 		gping.InviteURL,
@@ -264,8 +264,8 @@ func TestSponsorOSC8LinksStripANSIAndMarkdown(t *testing.T) {
 func TestFullWidthTableLayoutAndDNSWrapping(t *testing.T) {
 	ccJP, ccCN := "JP", "CN"
 	spURL := "https://leaflow.net"
-	ispJP := "Back Waves Limited"
-	ispCN := "China BGP"
+	asnJP := int64(64500)
+	asnCN := int64(64501)
 	orgBaidu := "Beijing Baidu Netcom Science Technology Co., Ltd."
 	asn := int64(55967)
 	city := "Central"
@@ -276,13 +276,13 @@ func TestFullWidthTableLayoutAndDNSWrapping(t *testing.T) {
 		"n1": {
 			ID: "n1", Name: "BackWaves JP | TKY | Global 03",
 			Location: gping.NodeLocation{CountryCode: &ccJP},
-			Network:  gping.NodeNetworkSummary{ISPName: &ispJP, SupportsIPv4: true, SupportsIPv6: true},
+			Network:  gping.NodeNetworkSummary{ASN: &asnJP, SupportsIPv4: true, SupportsIPv6: true},
 			Online:   true, Schedulable: true,
 		},
 		"n2": {
 			ID: "n2", Name: "pingje-cn-guangzhou",
 			Location: gping.NodeLocation{CountryCode: &ccCN},
-			Network:  gping.NodeNetworkSummary{ISPName: &ispCN, SupportsIPv4: true},
+			Network:  gping.NodeNetworkSummary{ASN: &asnCN, SupportsIPv4: true},
 			Sponsor:  &gping.NodeSponsor{Name: "Leaflow", URL: &spURL},
 			Online:   true, Schedulable: true,
 		},
@@ -309,8 +309,8 @@ func TestFullWidthTableLayoutAndDNSWrapping(t *testing.T) {
 	wide := StripANSI(RenderFrame(rs, false, 220))
 	for _, want := range []string{
 		"BackWaves JP | TKY | Global 03",
-		"Back Waves Limited",
-		"China BGP · Leaflow",
+		"AS64500",
+		"AS64501 · Leaflow",
 		"www.a.shifen.com.",
 		"www.wshifen.com.",
 		"103.235.46.96",

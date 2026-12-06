@@ -4,6 +4,8 @@ Multi-call global network diagnostics CLI suite (`gping`, `ghttp`, `gmtr`, `gtcp
 
 `gping` is a pure API client targeting the public [ping.je](https://ping.je) API (`https://api.ping.je`) and the commercial Leaflow Ping API (`https://ping.leaflow.cloud`). Login state is shared seamlessly with the [`leaflow`](https://github.com/LeaflowNET/leaflow) CLI (`~/.config/leaflow/config.yaml` and OS keychain).
 
+Geographic and ASN data supplied by ping.je includes DB-IP City Lite and ASN Lite. [DB-IP](https://db-ip.com/) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
 ## Commands
 
 A single binary acts as five tools via symlinks (created automatically by the installer or `gping install-links`), or via explicit subcommands (`gping <mode>`):

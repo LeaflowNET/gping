@@ -134,25 +134,12 @@ type NodeLocation struct {
 	Longitude     *float64 `json:"longitude"`
 }
 
-// CarrierBrief describes a carrier network attached to a probe node.
-type CarrierBrief struct {
-	ID          string `json:"id"`
-	Code        string `json:"code"`
-	DisplayName string `json:"display_name"`
-	ShortName   string `json:"short_name"`
-	IsPrimary   bool   `json:"is_primary"`
-}
-
-// NodeNetworkSummary describes the ASN, ISP, carriers, and protocol support of a node.
+// NodeNetworkSummary describes the routing ASN and supported address families.
 type NodeNetworkSummary struct {
-	ASN                *int64         `json:"asn"`
-	ISPName            *string        `json:"isp_name"`
-	PrimaryCarrierCode *string        `json:"primary_carrier_code"`
-	Carriers           []CarrierBrief `json:"carriers"`
-	NetworkType        string         `json:"network_type"`
-	SupportsIPv4       bool           `json:"supports_ipv4"`
-	SupportsIPv6       bool           `json:"supports_ipv6"`
-	SupportsHTTP3      bool           `json:"supports_http3"`
+	ASN           *int64 `json:"asn"`
+	SupportsIPv4  bool   `json:"supports_ipv4"`
+	SupportsIPv6  bool   `json:"supports_ipv6"`
+	SupportsHTTP3 bool   `json:"supports_http3"`
 }
 
 // NodeSponsor describes an optional third-party sponsor attributed to a probe node.
@@ -358,7 +345,7 @@ type DispatchSelector struct {
 	Countries         []string `json:"countries,omitempty"`
 	ExcludedCountries []string `json:"excluded_countries,omitempty"`
 	Regions           []string `json:"regions,omitempty"`
-	CarrierCodes      []string `json:"carrier_codes,omitempty"`
+	ASNs              []uint32 `json:"asns,omitempty"`
 	SelectionStrategy string   `json:"selection_strategy,omitempty"`
 	MaxNodes          int      `json:"max_nodes,omitempty"`
 }
@@ -450,7 +437,7 @@ type NodeFilter struct {
 	CountryCode     string
 	RegionCode      string
 	ContinentCode   string
-	CarrierCode     string
+	ASN             uint32
 	ProbeType       string
 	Limit           int
 }

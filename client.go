@@ -320,7 +320,7 @@ func (c *Client) ListNodes(ctx context.Context, f NodeFilter) ([]NodeInfo, error
 		q.Set("online", "true")
 	}
 	if f.SchedulableOnly {
-		q.Set("schedulable", "true")
+		q.Set("schedulable_only", "true")
 	}
 	if f.CountryCode != "" {
 		q.Set("country_code", strings.ToUpper(f.CountryCode))
@@ -331,8 +331,8 @@ func (c *Client) ListNodes(ctx context.Context, f NodeFilter) ([]NodeInfo, error
 	if f.ContinentCode != "" {
 		q.Set("continent_code", strings.ToUpper(f.ContinentCode))
 	}
-	if f.CarrierCode != "" {
-		q.Set("carrier_code", f.CarrierCode)
+	if f.ASN != 0 {
+		q.Set("asn", strconv.FormatUint(uint64(f.ASN), 10))
 	}
 	if f.ProbeType != "" {
 		q.Set("probe_type", f.ProbeType)
@@ -462,30 +462,11 @@ func (c *Client) CloseDispatch(ctx context.Context, dispatchID, viewerID string)
 	return c.doJSON(ctx, http.MethodPost, c.apiPrefix()+"/dispatches/"+url.PathEscape(dispatchID)+":close", body, nil, nil)
 }
 
-// isNativeRealtimeGrant reports whether grant points to the primary Go built-in WebSocket endpoint
-// (/v1/realtime/ws or /api/v1/realtime/ws), where RFC 6455 Ping/Pong renews the viewer lease automatically.
-// Returns false for temporary legacy EventBus grants (DEPRECATED(eventbus-compat)).
-func isNativeRealtimeGrant(grant RealtimeGrant) bool {
-	raw := strings.TrimSpace(grant.URL)
-	if raw == "" {
-		return false
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return strings.Contains(raw, "/realtime/ws")
-	}
-	return strings.HasSuffix(u.Path, "/realtime/ws")
-}
-
-// StreamRealtime connects to the primary Go built-in WebSocket (/v1/realtime/ws or /api/v1/realtime/ws)
-// and streams [LiveEvent]s.
-// DEPRECATED(eventbus-compat): temporarily continues decoding legacy EventBus batch frames
-// ({"type":"messages","messages":[...]}); will be removed in a future release.
+// StreamRealtime receives samples from the Ping WebSocket.
 func (c *Client) StreamRealtime(ctx context.Context, grant RealtimeGrant, probeType string, onSubscribed func(), onEvent func(LiveEvent)) error {
 	if strings.TrimSpace(grant.URL) == "" || strings.TrimSpace(grant.Ticket) == "" {
 		return errors.New("missing realtime grant")
 	}
-	nativeWS := isNativeRealtimeGrant(grant)
 	dialer := websocket.Dialer{HandshakeTimeout: 8 * time.Second}
 	hdr := http.Header{}
 	if c.UserAgent != "" {
@@ -511,9 +492,7 @@ func (c *Client) StreamRealtime(ctx context.Context, grant RealtimeGrant, probeT
 	go func() {
 		select {
 		case <-ctx.Done():
-			if nativeWS {
-				_ = writeJSON(map[string]any{"type": "close"}, 300*time.Millisecond)
-			}
+			_ = writeJSON(map[string]any{"type": "close"}, 300*time.Millisecond)
 			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(500*time.Millisecond))
 			_ = conn.Close()
 		case <-done:
@@ -524,34 +503,15 @@ func (c *Client) StreamRealtime(ctx context.Context, grant RealtimeGrant, probeT
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(8 * time.Second))
-	authenticated := false
-	for i := 0; i < 8; i++ {
-		var authReply struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-		}
-		if err := conn.ReadJSON(&authReply); err != nil {
-			return err
-		}
-		switch authReply.Type {
-		case "authenticated":
-			authenticated = true
-		case "error", "auth_error", "unauthorized":
-			return fmt.Errorf("%w: %s", ErrRealtimeAuthFailed, authReply.Message)
-		case "ping":
-			_ = writeJSON(map[string]any{"type": "pong"}, 4*time.Second)
-			continue
-		case "hello", "connected", "welcome":
-			continue
-		default:
-			return fmt.Errorf("%w: unexpected handshake frame %q (%s)", ErrRealtimeAuthFailed, authReply.Type, authReply.Message)
-		}
-		if authenticated {
-			break
-		}
+	var authReply struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
 	}
-	if !authenticated {
-		return fmt.Errorf("%w: did not receive authenticated confirmation", ErrRealtimeAuthFailed)
+	if err := conn.ReadJSON(&authReply); err != nil {
+		return err
+	}
+	if authReply.Type != "authenticated" {
+		return fmt.Errorf("%w: %s (%s)", ErrRealtimeAuthFailed, authReply.Type, authReply.Message)
 	}
 
 	if err := writeJSON(map[string]any{"type": "subscribe", "topics": []string{grant.Topic}}, 8*time.Second); err != nil {
@@ -593,35 +553,16 @@ func (c *Client) StreamRealtime(ctx context.Context, grant RealtimeGrant, probeT
 
 // DecodeRealtimeFrame decodes a single raw JSON WebSocket frame from the primary Go built-in
 // /v1/realtime/ws (or /api/v1/realtime/ws) endpoint ({"type":"event","data":{...}}).
-// DEPRECATED(eventbus-compat): temporarily keeps decoding legacy EventBus batch frames
-// ({"type":"messages","messages":[...]}); remove after EventBus retirement.
 func DecodeRealtimeFrame(fallbackProbeType string, raw []byte) ([]LiveEvent, map[string]IPMetadata) {
 	var env struct {
 		Type       string                `json:"type"`
 		IPMetadata map[string]IPMetadata `json:"ip_metadata"`
 		Data       json.RawMessage       `json:"data"`
-		Messages   []struct {
-			Data json.RawMessage `json:"data"`
-		} `json:"messages"`
 	}
 	if json.Unmarshal(raw, &env) != nil {
 		return nil, nil
 	}
 	switch env.Type {
-	case "messages":
-		if len(env.Messages) == 0 {
-			return nil, env.IPMetadata
-		}
-		out := make([]LiveEvent, 0, len(env.Messages))
-		for _, item := range env.Messages {
-			if len(item.Data) == 0 {
-				continue
-			}
-			if ev, ok := decodeRealtimePayload(fallbackProbeType, item.Data); ok {
-				out = append(out, ev)
-			}
-		}
-		return out, env.IPMetadata
 	case "event":
 		if len(env.Data) == 0 {
 			return nil, env.IPMetadata

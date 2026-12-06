@@ -51,78 +51,19 @@ func TestBuildWebURL(t *testing.T) {
 	}
 }
 
-func TestDecodeRealtimeFrameEventBusAndFallback(t *testing.T) {
-	// Native EventBus batch frame: {"type":"messages","messages":[{"data":{...}}, ...]}
-	batch := []byte(`{
-		"type": "messages",
-		"messages": [
-			{
-				"id": "m1",
-				"event": "ping.probe.sample",
-				"data": {
-					"probe_type": "ping",
-					"node_id": "n-hk",
-					"sequence": 4,
-					"terminal": true,
-					"emitted_at": "2026-12-05T10:00:00Z",
-					"succeeded": true,
-					"result": {
-						"resolved_ip": "1.1.1.1",
-						"sent_count": 4,
-						"received_count": 4,
-						"lost_count": 0,
-						"packet_loss_rate": 0,
-						"min_ms": 1.9,
-						"avg_ms": 2.0,
-						"max_ms": 2.1
-					}
-				}
-			},
-			{
-				"id": "m2",
-				"event": "ping.probe.sample",
-				"data": {
-					"probe_type": "ping",
-					"node_id": "n-bj",
-					"sequence": 4,
-					"terminal": true,
-					"emitted_at": "2026-12-05T10:00:01Z",
-					"succeeded": false,
-					"result": {
-						"resolved_ip": "1.1.1.1",
-						"sent_count": 4,
-						"received_count": 0,
-						"lost_count": 4,
-						"packet_loss_rate": 1,
-						"ip_metadata": {
-							"1.1.1.1": {"ip": "1.1.1.1", "country_code": "AU", "asn": 13335, "org": "Cloudflare"}
-						}
-					}
-				}
-			}
-		]
-	}`)
-
-	evs, _ := DecodeRealtimeFrame(ProbePing, batch)
-	if len(evs) != 2 {
-		t.Fatalf("expected 2 decoded EventBus batch events, got %d", len(evs))
+func TestDecodeRealtimeFrame(t *testing.T) {
+	legacy := []byte(`{"type":"messages","messages":[{"data":{"probe_type":"ping","node_id":"test"}}]}`)
+	if evs, _ := DecodeRealtimeFrame(ProbePing, legacy); len(evs) != 0 {
+		t.Fatal("accepted an obsolete batch envelope")
 	}
-	if evs[0].Sample.NodeID != "n-hk" || !evs[0].Sample.Terminal || !evs[0].Sample.Succeeded || evs[0].Sample.Ping == nil || *evs[0].Sample.Ping.AvgMs != 2.0 {
-		t.Fatalf("unexpected first batch sample: %+v", evs[0].Sample)
-	}
-	if evs[1].Sample.NodeID != "n-bj" || !evs[1].Sample.Terminal || evs[1].Sample.Succeeded || evs[1].IPMetadata["1.1.1.1"].IP != "1.1.1.1" {
-		t.Fatalf("unexpected second batch sample: %+v", evs[1])
-	}
-
-	// Single fallback frame: {"type":"event","data":{...}}
 	single := []byte(`{"type":"event","data":{"probe_type":"tcp","node_id":"n-sg","sequence":1,"terminal":true,"succeeded":true,"result":{"resolved_ip":"1.1.1.1","port":443,"connected":true,"total_ms":3.2}}}`)
-	evs, _ = DecodeRealtimeFrame(ProbeTCP, single)
+	evs, _ := DecodeRealtimeFrame(ProbeTCP, single)
 	if len(evs) != 1 || evs[0].Sample.TCP == nil || !evs[0].Sample.TCP.Connected {
 		t.Fatalf("unexpected fallback single event: %+v", evs)
 	}
 }
 
-func TestSDKRunWithEventBusBatchAndFinalBackfill(t *testing.T) {
+func TestSDKRunWithNativeStreamAndFinalBackfill(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	var wsURL string
 	var wsSent atomic.Bool
@@ -173,23 +114,18 @@ func TestSDKRunWithEventBusBatchAndFinalBackfill(t *testing.T) {
 			_ = c.ReadJSON(&msg)
 			_ = c.WriteJSON(map[string]any{"type": "authenticated"})
 			_ = c.ReadJSON(&msg)
-			// Emit EventBus batch without ip_metadata to verify final enrichment backfill runs automatically.
+			// Emit native samples without ip_metadata to verify final enrichment backfill runs automatically.
 			wsSent.Store(true)
-			_ = c.WriteJSON(map[string]any{
-				"type": "messages",
-				"messages": []map[string]any{
-					{"data": map[string]any{
-						"probe_type": "ping", "node_id": "n-hk", "sequence": 4, "terminal": true, "succeeded": true,
-						"emitted_at": time.Now().UTC().Format(time.RFC3339Nano),
-						"result":     map[string]any{"resolved_ip": "1.1.1.1", "sent_count": 4, "received_count": 4, "packet_loss_rate": 0, "min_ms": 1.8, "avg_ms": 2.0, "max_ms": 2.2},
-					}},
-					{"data": map[string]any{
-						"probe_type": "ping", "node_id": "n-bj", "sequence": 4, "terminal": true, "succeeded": false,
-						"emitted_at": time.Now().UTC().Format(time.RFC3339Nano),
-						"result":     map[string]any{"resolved_ip": "1.1.1.1", "sent_count": 4, "received_count": 0, "lost_count": 4, "packet_loss_rate": 1},
-					}},
-				},
-			})
+			_ = c.WriteJSON(map[string]any{"type": "event", "data": map[string]any{
+				"probe_type": "ping", "node_id": "n-hk", "sequence": 4, "terminal": true, "succeeded": true,
+				"emitted_at": time.Now().UTC().Format(time.RFC3339Nano),
+				"result":     map[string]any{"resolved_ip": "1.1.1.1", "sent_count": 4, "received_count": 4, "packet_loss_rate": 0, "min_ms": 1.8, "avg_ms": 2.0, "max_ms": 2.2},
+			}})
+			_ = c.WriteJSON(map[string]any{"type": "event", "data": map[string]any{
+				"probe_type": "ping", "node_id": "n-bj", "sequence": 4, "terminal": true, "succeeded": false,
+				"emitted_at": time.Now().UTC().Format(time.RFC3339Nano),
+				"result":     map[string]any{"resolved_ip": "1.1.1.1", "sent_count": 4, "received_count": 0, "lost_count": 4, "packet_loss_rate": 1},
+			}})
 			time.Sleep(200 * time.Millisecond)
 		}
 	}))
@@ -211,7 +147,7 @@ func TestSDKRunWithEventBusBatchAndFinalBackfill(t *testing.T) {
 		t.Fatal("expected viewer lease closed")
 	}
 	if streamed.Load() != 2 {
-		t.Fatalf("expected 2 streamed EventBus samples, got %d", streamed.Load())
+		t.Fatalf("expected 2 streamed samples, got %d", streamed.Load())
 	}
 	if res.Summary.Terminal != 2 || res.Summary.Succeeded != 1 || res.Summary.Failed != 1 {
 		t.Fatalf("unexpected summary: %+v", res.Summary)

@@ -377,7 +377,7 @@ func measureRowWidths(rs *gping.RunState) (maxNode, maxCar, maxSponsor int) {
 			maxNode = nw
 		}
 
-		car := rs.CarrierLabel(id)
+		car := rs.ASNLabel(id)
 		cw := runewidth.StringWidth(car)
 		if spName, _, hasSp := rs.Sponsor(id); hasSp {
 			sw := runewidth.StringWidth(spName)
@@ -461,7 +461,7 @@ func renderPingTable(b *strings.Builder, rs *gping.RunState, c styler, width int
 	writeRule(b, c, totalW)
 	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s\n",
 		c.header(padRight("NODE", nodeW)),
-		c.header(padRight("CARRIER", carW)),
+		c.header(padRight("ASN", carW)),
 		c.header(padRight("RESOLVED IP / GEO", ipW)),
 		c.header(padLeft("LOSS", 6)),
 		c.header(padLeft("MIN", 7)),
@@ -472,7 +472,7 @@ func renderPingTable(b *strings.Builder, rs *gping.RunState, c styler, width int
 	writeRule(b, c, totalW)
 
 	for _, id := range rs.SortedNodeIDs() {
-		car := formatCarrierCell(rs, id, carW, c)
+		car := formatASNCell(rs, id, carW, c)
 		sm, ok := rs.Samples[id]
 		if !ok {
 			if rs.Done {
@@ -624,7 +624,7 @@ func renderContinuousPingTable(b *strings.Builder, rs *gping.RunState, c styler,
 	writeRule(b, c, totalW)
 	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s\n",
 		c.header(padRight("NODE", nodeW)),
-		c.header(padRight("CARRIER", carW)),
+		c.header(padRight("ASN", carW)),
 		c.header(padRight("RESOLVED IP", ipW)),
 		c.header(padLeft("SNT", 4)),
 		c.header(padLeft("LOSS", 6)),
@@ -635,7 +635,7 @@ func renderContinuousPingTable(b *strings.Builder, rs *gping.RunState, c styler,
 	writeRule(b, c, totalW)
 
 	for _, id := range rs.SortedNodeIDs() {
-		car := formatCarrierCell(rs, id, carW, c)
+		car := formatASNCell(rs, id, carW, c)
 		sm, ok := rs.Samples[id]
 		if !ok {
 			fmt.Fprintf(b, "%s %s  %s  %s\n",
@@ -871,7 +871,7 @@ func renderTCPTable(b *strings.Builder, rs *gping.RunState, c styler, width int)
 	writeRule(b, c, totalW)
 	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s  %s  %s\n",
 		c.header(padRight("NODE", nodeW)),
-		c.header(padRight("CARRIER", carW)),
+		c.header(padRight("ASN", carW)),
 		c.header(padRight("RESOLVED IP / GEO", ipW)),
 		c.header(padLeft("PORT", 5)),
 		c.header(padRight("STATE", 5)),
@@ -882,7 +882,7 @@ func renderTCPTable(b *strings.Builder, rs *gping.RunState, c styler, width int)
 	writeRule(b, c, totalW)
 
 	for _, id := range rs.SortedNodeIDs() {
-		car := formatCarrierCell(rs, id, carW, c)
+		car := formatASNCell(rs, id, carW, c)
 		sm, ok := rs.Samples[id]
 		if !ok {
 			if rs.Done {
@@ -972,7 +972,7 @@ func renderDNSTable(b *strings.Builder, rs *gping.RunState, c styler, width int)
 	writeRule(b, c, totalW)
 	fmt.Fprintf(b, "  %s  %s  %s  %s  %s  %s\n",
 		c.header(padRight("NODE", nodeW)),
-		c.header(padRight("CARRIER", carW)),
+		c.header(padRight("ASN", carW)),
 		c.header(padRight("RESOLVER", resW)),
 		c.header(padRight("RCODE", 8)),
 		c.header(padLeft("TIME", 7)),
@@ -981,7 +981,7 @@ func renderDNSTable(b *strings.Builder, rs *gping.RunState, c styler, width int)
 	writeRule(b, c, totalW)
 
 	for _, id := range rs.SortedNodeIDs() {
-		car := formatCarrierCell(rs, id, carW, c)
+		car := formatASNCell(rs, id, carW, c)
 		sm, ok := rs.Samples[id]
 		if !ok {
 			fmt.Fprintf(b, "%s %s  %s  %s\n",
@@ -1050,7 +1050,7 @@ func renderMTRTables(b *strings.Builder, rs *gping.RunState, c styler, width int
 			b.WriteByte('\n')
 		}
 		sm, ok := rs.Samples[id]
-		header := fmt.Sprintf("%s %s  %s%s", c.wrap(ansiCyan, "▸"), c.bold(rs.NodeDisplayName(id)), c.muted(rs.CarrierLabel(id)), formatSponsorSuffix(rs, id, c))
+		header := fmt.Sprintf("%s %s  %s%s", c.wrap(ansiCyan, "▸"), c.bold(rs.NodeDisplayName(id)), c.muted(rs.ASNLabel(id)), formatSponsorSuffix(rs, id, c))
 		if !ok {
 			fmt.Fprintf(b, "%s  %s\n", header, renderPendingCell(rs, 16, c))
 			continue
@@ -1286,35 +1286,35 @@ func RenderMarkdown(rs *gping.RunState) string {
 	fmt.Fprintf(&b, "### `ping.je` %s%s `%s`\n\n", rs.ProbeType, headingTag, rs.Target)
 	switch rs.ProbeType {
 	case gping.ProbeHTTP:
-		b.WriteString("| Node | Carrier | Code | Proto | Resolved IP | TTFB | Total | Body |\n")
+		b.WriteString("| Node | ASN | Code | Proto | Resolved IP | TTFB | Total | Body |\n")
 		b.WriteString("| :--- | :--- | ---: | :--- | :--- | ---: | ---: | ---: |\n")
 		for _, id := range rs.SortedNodeIDs() {
 			sm, ok := rs.Samples[id]
 			if !ok {
-				fmt.Fprintf(&b, "| %s | %s | — | — | — | — | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdPendingLabel(rs))
+				fmt.Fprintf(&b, "| %s | %s | — | — | — | — | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), mdPendingLabel(rs))
 				continue
 			}
 			if sm.HTTP == nil || !sm.Succeeded {
-				fmt.Fprintf(&b, "| %s | %s | ERR | — | — | — | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(sampleErrorText(sm)))
+				fmt.Fprintf(&b, "| %s | %s | ERR | — | — | — | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), mdEsc(sampleErrorText(sm)))
 				continue
 			}
 			h := sm.HTTP
 			fmt.Fprintf(&b, "| %s | %s | %d | %s | %s | %s | %s | %s |\n",
-				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), h.StatusCode, shortProto(h.Protocol),
+				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), h.StatusCode, shortProto(h.Protocol),
 				mdEsc(formatIPWithMeta(rs, gping.DerefString(h.ResolvedIP), true, 48)), optMs(h.TtfbMs), optMs(h.TotalMs),
 				formatBodySize(h.BodyBytes, h.ContentLength))
 		}
 	case gping.ProbeDNS:
-		b.WriteString("| Node | Carrier | Resolver | Rcode | Time | Answers |\n")
+		b.WriteString("| Node | ASN | Resolver | Rcode | Time | Answers |\n")
 		b.WriteString("| :--- | :--- | :--- | :--- | ---: | :--- |\n")
 		for _, id := range rs.SortedNodeIDs() {
 			sm, ok := rs.Samples[id]
 			if !ok {
-				fmt.Fprintf(&b, "| %s | %s | — | — | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdPendingLabel(rs))
+				fmt.Fprintf(&b, "| %s | %s | — | — | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), mdPendingLabel(rs))
 				continue
 			}
 			if sm.DNS == nil || !sm.Succeeded {
-				fmt.Fprintf(&b, "| %s | %s | — | ERR | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(sampleErrorText(sm)))
+				fmt.Fprintf(&b, "| %s | %s | — | ERR | — | %s |\n", mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), mdEsc(sampleErrorText(sm)))
 				continue
 			}
 			d := sm.DNS
@@ -1323,31 +1323,31 @@ func RenderMarkdown(rs *gping.RunState) string {
 				vals = append(vals, fmt.Sprintf("`%s %s`", a.Type, a.Value))
 			}
 			fmt.Fprintf(&b, "| %s | %s | %s (%s) | %s | %s | %s |\n",
-				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), d.ResolverUsed, strings.ToUpper(d.Transport),
+				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), d.ResolverUsed, strings.ToUpper(d.Transport),
 				d.Rcode, fmtMs(d.QueryMs), strings.Join(vals, ", "))
 		}
 	case gping.ProbeTCP:
-		b.WriteString("| Node | Carrier | Resolved IP | Port | State | Connect | Total |\n")
+		b.WriteString("| Node | ASN | Resolved IP | Port | State | Connect | Total |\n")
 		b.WriteString("| :--- | :--- | :--- | ---: | :--- | ---: | ---: |\n")
 		for _, id := range rs.SortedNodeIDs() {
 			sm, ok := rs.Samples[id]
 			if !ok {
 				fmt.Fprintf(&b, "| %s | %s | — | — | %s | — | — |\n",
-					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), strings.ToUpper(mdPendingLabel(rs)))
+					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), strings.ToUpper(mdPendingLabel(rs)))
 				continue
 			}
 			if sm.TCP == nil || !sm.Succeeded || !sm.TCP.Connected {
 				fmt.Fprintf(&b, "| %s | %s | %s | — | FAIL | — | %s |\n",
-					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(gping.SampleResolvedIP(sm)), mdEsc(sampleErrorText(sm)))
+					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), mdEsc(gping.SampleResolvedIP(sm)), mdEsc(sampleErrorText(sm)))
 				continue
 			}
 			t := sm.TCP
 			fmt.Fprintf(&b, "| %s | %s | %s | %d | OPEN | %s | %s |\n",
-				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(formatIPWithMeta(rs, gping.DerefString(t.ResolvedIP), true, 48)),
+				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), mdEsc(formatIPWithMeta(rs, gping.DerefString(t.ResolvedIP), true, 48)),
 				t.Port, optMs(t.ConnectMs), optMs(t.TotalMs))
 		}
 	default:
-		b.WriteString("| Node | Carrier | Resolved IP | Loss | Min | Avg | Max |\n")
+		b.WriteString("| Node | ASN | Resolved IP | Loss | Min | Avg | Max |\n")
 		b.WriteString("| :--- | :--- | :--- | ---: | ---: | ---: | ---: |\n")
 		for _, id := range rs.SortedNodeIDs() {
 			sm, ok := rs.Samples[id]
@@ -1357,13 +1357,13 @@ func RenderMarkdown(rs *gping.RunState) string {
 					loss = "100%"
 				}
 				fmt.Fprintf(&b, "| %s | %s | — | %s | — | — | %s |\n",
-					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), loss, mdPendingLabel(rs))
+					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), loss, mdPendingLabel(rs))
 				continue
 			}
 			if sm.Ping != nil {
 				p := sm.Ping
 				fmt.Fprintf(&b, "| %s | %s | %s | %.0f%% | %s | %s | %s |\n",
-					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(formatIPWithMeta(rs, gping.DerefString(p.ResolvedIP), true, 48)),
+					mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), mdEsc(formatIPWithMeta(rs, gping.DerefString(p.ResolvedIP), true, 48)),
 					p.PacketLossRate*100, optMs(p.MinMs), optMs(p.AvgMs), optMs(p.MaxMs))
 				continue
 			}
@@ -1374,7 +1374,7 @@ func RenderMarkdown(rs *gping.RunState) string {
 			}
 			loss, _ := rs.LossRate(id, sm)
 			fmt.Fprintf(&b, "| %s | %s | %s | %.0f%% | — | %s | — |\n",
-				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.CarrierLabel(id)), mdEsc(formatIPWithMeta(rs, gping.SampleResolvedIP(sm), true, 48)),
+				mdEsc(rs.NodeDisplayName(id)), mdEsc(rs.ASNLabel(id)), mdEsc(formatIPWithMeta(rs, gping.SampleResolvedIP(sm), true, 48)),
 				loss*100, optMs(rp))
 		}
 	}
@@ -1432,27 +1432,6 @@ func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerM
 	if len(termWidth) > 0 && termWidth[0] > 0 {
 		width = termWidth[0]
 	}
-	nodeCarrierText := func(n gping.NodeInfo) string {
-		if len(n.Network.Carriers) > 0 {
-			cb := n.Network.Carriers[0]
-			if cb.ShortName != "" {
-				return cb.ShortName
-			}
-			if cb.DisplayName != "" {
-				return cb.DisplayName
-			}
-			if cb.Code != "" {
-				return cb.Code
-			}
-		}
-		if pc := gping.DerefString(n.Network.PrimaryCarrierCode); pc != "" {
-			return pc
-		}
-		if isp := gping.DerefString(n.Network.ISPName); isp != "" {
-			return isp
-		}
-		return "—"
-	}
 	nodeLocText := func(n gping.NodeInfo) string {
 		if rc := gping.DerefString(n.Location.RegionCode); rc != "" {
 			return rc
@@ -1467,7 +1446,7 @@ func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerM
 		if w := runewidth.StringWidth(nodeLocText(n)); w > maxLoc {
 			maxLoc = w
 		}
-		if w := runewidth.StringWidth(nodeCarrierText(n)); w > maxCar {
+		if w := runewidth.StringWidth(n.Network.ASNLabel()); w > maxCar {
 			maxCar = w
 		}
 		if spName, _, ok := gping.CleanNodeSponsor(n.Sponsor); ok {
@@ -1491,7 +1470,7 @@ func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerM
 		c.header(padRight("ID", 26)),
 		c.header(padRight("NAME", nameW)),
 		c.header(padRight("LOC", locW)),
-		c.header(padRight("CARRIER / ISP", carW)),
+		c.header(padRight("ASN", carW)),
 		c.header(padRight("SPONSOR", spW)),
 		c.header(padRight("STACK", 7)),
 		c.header(padRight("SCOPE", 10)),
@@ -1519,7 +1498,7 @@ func RenderNodesTable(nodes []gping.NodeInfo, baseURL string, mode gping.CallerM
 			}
 		}
 		loc := nodeLocText(n)
-		car := nodeCarrierText(n)
+		car := n.Network.ASNLabel()
 		stack := ""
 		if n.Network.SupportsIPv4 {
 			stack += "v4"
@@ -2250,8 +2229,8 @@ func formatSponsorCell(sp *gping.NodeSponsor, width int, c styler) string {
 	return styleSponsorLabel(disp, safeURL, c) + strings.Repeat(" ", pad)
 }
 
-func formatCarrierCell(rs *gping.RunState, id string, carW int, c styler) string {
-	car := rs.CarrierLabel(id)
+func formatASNCell(rs *gping.RunState, id string, carW int, c styler) string {
+	car := rs.ASNLabel(id)
 	spName, spURL, hasSp := rs.Sponsor(id)
 	if !hasSp || carW < 8 {
 		return c.muted(padRight(truncateWidth(car, carW), carW))
@@ -2267,7 +2246,7 @@ func formatCarrierCell(rs *gping.RunState, id string, carW int, c styler) string
 		pad := carW - (carVisW + sepW + spVisW)
 		return c.muted(car+sep) + styleSponsorLabel(spName, spURL, c) + strings.Repeat(" ", pad)
 	}
-	// Preserve readable clickable sponsor alongside abbreviated carrier within exact carW.
+	// Preserve readable clickable sponsor alongside ASN within exact carW.
 	avail := carW - sepW
 	if avail < 6 {
 		return c.muted(padRight(truncateWidth(car, carW), carW))

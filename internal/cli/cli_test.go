@@ -68,7 +68,7 @@ func TestEndToEndCLIWaitStreamAndMarkdown(t *testing.T) {
 				"items": []map[string]any{{
 					"id": "01NODE00000000000000000001", "scope": "official", "name": "Hong Kong #1",
 					"location": map[string]any{"country_code": "HK"},
-					"network":  map[string]any{"primary_carrier_code": "cn.bgp", "supports_ipv4": true},
+					"network":  map[string]any{"asn": 64500, "supports_ipv4": true},
 					"online":   true, "schedulable": true,
 				}},
 			})
@@ -147,22 +147,20 @@ func TestEndToEndCLIWaitStreamAndMarkdown(t *testing.T) {
 			_ = c.WriteJSON(map[string]any{"type": "authenticated"})
 			var subMsg map[string]any
 			_ = c.ReadJSON(&subMsg)
-			// Native EventBus batch envelope
+			// Ping WebSocket sample
 			_ = c.WriteJSON(map[string]any{
-				"type": "messages",
-				"messages": []map[string]any{{
-					"data": map[string]any{
-						"probe_type": "ping", "node_id": "01NODE00000000000000000001", "sequence": 4,
-						"terminal": true, "emitted_at": time.Now().UTC().Format(time.RFC3339Nano), "succeeded": true,
-						"result": map[string]any{
-							"resolved_ip": "1.1.1.1", "sent_count": 4, "received_count": 4, "lost_count": 0,
-							"packet_loss_rate": 0, "min_ms": 9.1, "avg_ms": 10.2, "max_ms": 11.5, "stddev_ms": 0.6,
-						},
-						"ip_metadata": map[string]any{
-							"1.1.1.1": map[string]any{"ip": "1.1.1.1", "country_code": "AU", "asn": 13335, "org": "Cloudflare"},
-						},
+				"type": "event",
+				"data": map[string]any{
+					"probe_type": "ping", "node_id": "01NODE00000000000000000001", "sequence": 4,
+					"terminal": true, "emitted_at": time.Now().UTC().Format(time.RFC3339Nano), "succeeded": true,
+					"result": map[string]any{
+						"resolved_ip": "1.1.1.1", "sent_count": 4, "received_count": 4, "lost_count": 0,
+						"packet_loss_rate": 0, "min_ms": 9.1, "avg_ms": 10.2, "max_ms": 11.5, "stddev_ms": 0.6,
 					},
-				}},
+					"ip_metadata": map[string]any{
+						"1.1.1.1": map[string]any{"ip": "1.1.1.1", "country_code": "AU", "asn": 13335, "org": "Cloudflare"},
+					},
+				},
 			})
 			time.Sleep(150 * time.Millisecond)
 		}
@@ -196,7 +194,7 @@ func TestEndToEndCLIWaitStreamAndMarkdown(t *testing.T) {
 		t.Fatalf("ghttp markdown failed code=%d out=%s err=%s", code, out.String(), errBuf.String())
 	}
 
-	// 3. Realtime WS stream mode (EventBus batch) closes viewer and emits web link + invite footer
+	// 3. Realtime WS stream mode (native WebSocket) closes viewer and emits web link + invite footer
 	out.Reset()
 	errBuf.Reset()
 	code = Main([]string{"gping", "--api", srv.URL, "--mode", "stream", "1.1.1.1"}, "0.2.0", nil, &out, &errBuf)

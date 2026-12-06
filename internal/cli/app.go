@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -237,15 +239,9 @@ func promptSelectMTRNode(in io.Reader, out io.Writer, nodes []gping.NodeInfo) (g
 		if cc == "" {
 			cc = "--"
 		}
-		car := ""
-		if len(n.Network.Carriers) > 0 {
-			cb := n.Network.Carriers[0]
-			car = firstNonEmpty(cb.ShortName, cb.DisplayName, cb.Code)
-		}
-		car = firstNonEmpty(car, gping.DerefString(n.Network.PrimaryCarrierCode), gping.DerefString(n.Network.ISPName))
 		meta := ""
-		if car != "" {
-			meta = " · " + car
+		if asn := n.Network.ASNLabel(); asn != "—" {
+			meta = " · " + asn
 		}
 		if spName, _, ok := gping.CleanNodeSponsor(n.Sponsor); ok {
 			meta += " · sponsor: " + spName
@@ -282,18 +278,18 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 	bindCommonFlags(fs, &cf)
 
 	// Selector flags
-	var countries, regions, carriers, continents, excludes, nodeIDs, scopes []string
+	var countries, regions, asnInputs, continents, excludes, nodeIDs, scopes []string
 	var maxNodes int
 	var strategy string
 	fs.StringSliceVar(&countries, "country", nil, "Target node ISO 3166-1 country codes (e.g. CN,HK,US)")
 	fs.StringSliceVar(&regions, "region", nil, "Target node ISO 3166-2 region codes (e.g. CN-GD,US-CA)")
-	fs.StringSliceVar(&carriers, "carrier", nil, "Target carrier codes (e.g. cn.telecom,cn.unicom,cn.mobile,cn.bgp)")
+	fs.StringSliceVar(&asnInputs, "asn", nil, "Target routing ASNs (e.g. 13335,15169)")
 	fs.StringSliceVar(&continents, "continent", nil, "Target continent codes (e.g. AS,EU,NA)")
 	fs.StringSliceVar(&excludes, "exclude", nil, "Excluded country codes")
 	fs.StringSliceVar(&nodeIDs, "node", nil, "Explicit node ULID(s)")
 	fs.StringSliceVar(&scopes, "scope", nil, "Commercial node scopes: official,contributed,project")
 	fs.IntVar(&maxNodes, "max-nodes", 0, "Maximum nodes to dispatch (1..120)")
-	fs.StringVar(&strategy, "strategy", "", "Selection strategy: per_region_carrier|global_balanced|per_country")
+	fs.StringVar(&strategy, "strategy", "", "Selection strategy: per_region_asn|global_balanced|per_country")
 
 	// Commercial flags
 	var allowPrivate, saveRun bool
@@ -377,6 +373,14 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		return code
 	}
 
+	var asns []uint32
+	for _, raw := range asnInputs {
+		value, err := strconv.ParseUint(strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(raw)), "AS"), 10, 32)
+		if err != nil || value == 0 {
+			return reportUsage(stderr, asJSON, "invalid ASN: "+raw, "use an ASN between 1 and 4294967295")
+		}
+		asns = append(asns, uint32(value))
+	}
 	pos := fs.Args()
 	// Support dig-style `gdns @1.1.1.1 example.com AAAA`
 	if probeType == gping.ProbeDNS {
@@ -581,7 +585,6 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 			xSet := toStringSet(cleanUpper(excludes, true))
 			rSet := toStringSet(cleanUpper(regions, true))
 			ctSet := toStringSet(cleanUpper(continents, true))
-			carSet := toStringSet(cleanUpper(carriers, false))
 			var filtered []gping.NodeInfo
 			for _, n := range candidates {
 				if !n.Online || !n.Schedulable {
@@ -602,7 +605,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 				if len(ctSet) > 0 && !ctSet[ct] {
 					continue
 				}
-				if len(carSet) > 0 && !nodeMatchesCarrier(n, carSet) {
+				if len(asns) > 0 && (n.Network.ASN == nil || *n.Network.ASN <= 0 || *n.Network.ASN > math.MaxUint32 || !slices.Contains(asns, uint32(*n.Network.ASN))) {
 					continue
 				}
 				filtered = append(filtered, n)
@@ -623,7 +626,7 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		Countries:         cleanUpper(countries, true),
 		ExcludedCountries: cleanUpper(excludes, true),
 		Regions:           cleanUpper(regions, true),
-		CarrierCodes:      cleanUpper(carriers, false),
+		ASNs:              asns,
 		SelectionStrategy: strings.TrimSpace(strategy),
 		MaxNodes:          maxNodes,
 	}
@@ -632,11 +635,11 @@ func runProbe(ctx context.Context, binName, probeType string, args []string, ver
 		sel.Countries = nil
 		sel.ExcludedCountries = nil
 		sel.Regions = nil
-		sel.CarrierCodes = nil
+		sel.ASNs = nil
 		sel.MaxNodes = 1
 	}
 	hasSel := len(sel.Scopes)+len(sel.NodeIDs)+len(sel.Continents)+len(sel.Countries)+
-		len(sel.ExcludedCountries)+len(sel.Regions)+len(sel.CarrierCodes) > 0 ||
+		len(sel.ExcludedCountries)+len(sel.Regions)+len(sel.ASNs) > 0 ||
 		sel.SelectionStrategy != "" || sel.MaxNodes > 0
 
 	payload := gping.DispatchRequest{
@@ -994,13 +997,14 @@ func runNodes(ctx context.Context, binName string, args []string, version string
 	fs := pflag.NewFlagSet(cmdPath, pflag.ContinueOnError)
 	var cf commonFlags
 	bindCommonFlags(fs, &cf)
-	var country, region, continent, carrier, probeType string
+	var country, region, continent, probeType string
+	var asn uint32
 	var scopes []string
 	var onlineOnly, asJSON bool
 	fs.StringVar(&country, "country", "", "Filter by ISO 3166-1 country code")
 	fs.StringVar(&region, "region", "", "Filter by ISO 3166-2 region code")
 	fs.StringVar(&continent, "continent", "", "Filter by continent code")
-	fs.StringVar(&carrier, "carrier", "", "Filter by carrier code")
+	fs.Uint32Var(&asn, "asn", 0, "Filter by routing ASN")
 	fs.StringVar(&probeType, "probe", "", "Filter by supported probe type")
 	fs.StringSliceVar(&scopes, "scope", nil, "Commercial scopes: official,contributed,project")
 	fs.BoolVar(&onlineOnly, "online", false, "Only show online nodes")
@@ -1014,6 +1018,9 @@ func runNodes(ctx context.Context, binName string, args []string, version string
 	if ok, code := rejectExtraArgs(fs.Args(), args, 0, cmdPath, stderr); !ok {
 		return code
 	}
+	if fs.Changed("asn") && asn == 0 {
+		return reportUsage(stderr, asJSON, "invalid ASN 0", "use a positive ASN")
+	}
 	cl, _, _, err := buildClient(cf, len(scopes) > 0, version)
 	if err != nil {
 		return reportError(stderr, asJSON, err)
@@ -1024,7 +1031,7 @@ func runNodes(ctx context.Context, binName string, args []string, version string
 		CountryCode:   country,
 		RegionCode:    region,
 		ContinentCode: continent,
-		CarrierCode:   carrier,
+		ASN:           asn,
 		ProbeType:     probeType,
 		Limit:         200,
 	})
@@ -1269,18 +1276,6 @@ func toStringSet(items []string) map[string]bool {
 		m[it] = true
 	}
 	return m
-}
-
-func nodeMatchesCarrier(n gping.NodeInfo, want map[string]bool) bool {
-	if pc := strings.TrimSpace(gping.DerefString(n.Network.PrimaryCarrierCode)); pc != "" && want[pc] {
-		return true
-	}
-	for _, c := range n.Network.Carriers {
-		if want[strings.TrimSpace(c.Code)] {
-			return true
-		}
-	}
-	return false
 }
 
 func printRootUsage(w io.Writer, binName, version string) {
