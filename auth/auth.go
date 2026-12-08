@@ -41,7 +41,7 @@ const (
 	DefaultAccountBase = "https://account.leaflow.cloud"
 	DefaultPublicAPI   = gping.DefaultPublicAPI
 	DefaultProjectAPI  = gping.DefaultProjectAPI
-	ScopedExchangePath = "/account/v1/projects/{projectId}/scoped-tokens"
+	ScopedExchangePath = "/api/v1/projects/{projectId}/scoped-tokens"
 	EnvToken           = gping.EnvToken
 	loginScope         = "openid profile email iam offline_access"
 	tokenExpirySkew    = 30 * time.Second
